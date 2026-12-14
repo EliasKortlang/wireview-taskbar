@@ -53,7 +53,8 @@ Right-click the widget and choose Settings. Double-click it to open the WireView
 
 ## Install
 
-Download `WireViewTaskbar-Setup.exe` from the latest release and run it. It installs for your user
+Download **`WireViewTaskbar-Setup.exe`** from the
+[latest release](https://github.com/EliasKortlang/wireview-taskbar/releases/latest) and run it. It installs for your user
 only and starts the widget right away. Remove it in Settings > Apps > Installed apps.
 
 ## Build
@@ -68,6 +69,11 @@ from the Windows SDK and Visual Studio Build Tools; without them it builds witho
 
 ## Release
 
-1. Raise `version` in `Cargo.toml` and build.
-2. Copy `target\release\WireViewTaskbar.exe` to `WireViewTaskbar-Setup.exe`.
-3. Publish a GitHub release tagged `v<version>` with that file attached.
+Work happens on `develop`; `main` only gets what is released.
+
+1. On `develop`, raise `version` in `Cargo.toml`.
+2. Merge `develop` into `main` and push.
+3. Tag `main` with that version and push the tag: `git tag v1.1.0` and `git push origin v1.1.0`.
+
+GitHub then builds `WireViewTaskbar-Setup.exe` and publishes it as the release. Installed copies
+update themselves from it.
