@@ -1,6 +1,6 @@
 //! The user's choices, saved in %APPDATA%\WireViewTaskbar\settings.json, and "Start with Windows".
 
-use crate::model::{BarColor, Style, TextWeight, ThemeMode};
+use crate::model::{BarColor, SecondLine, Style, TextWeight, ThemeMode};
 use crate::serial::read_string;
 use std::path::PathBuf;
 use windows::core::HSTRING;
@@ -19,11 +19,13 @@ pub struct Settings {
     pub display: u8,
     /// A Windows notification when the imbalance alarm goes off.
     pub notify: bool,
+    /// What the two-line style shows under the highest wire.
+    pub second_line: SecondLine,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true }
+        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power }
     }
 }
 
@@ -61,6 +63,11 @@ impl Settings {
         if let Some(v) = string_value(json, "Display") {
             s.display = v.strip_prefix("Display ").and_then(|n| n.parse().ok()).unwrap_or(0);
         }
+        if let Some(v) = string_value(json, "SecondLine") {
+            if let Some(l) = SecondLine::ALL.into_iter().find(|l| l.name() == v) {
+                s.second_line = l;
+            }
+        }
         s.auto_update = flag(json, "AutoUpdate");
         s.notify = flag(json, "AlarmNotification");
         s
@@ -68,14 +75,15 @@ impl Settings {
 
     pub fn to_json(self) -> String {
         format!(
-            "{{\n  \"Color\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {}\n}}\n",
+            "{{\n  \"Color\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {},\n  \"SecondLine\": \"{}\"\n}}\n",
             self.color.name(),
             self.style.name(),
             self.weight.name(),
             self.auto_update,
             self.theme.name(),
             if self.display == 0 { "Main".to_string() } else { format!("Display {}", self.display) },
-            self.notify
+            self.notify,
+            self.second_line.name()
         )
     }
 
@@ -154,6 +162,13 @@ mod tests {
     }
 
     #[test]
+    fn second_line_choice_is_saved() {
+        assert_eq!(Settings::default().second_line, SecondLine::Power);
+        let s = Settings { second_line: SecondLine::Sensor2, ..Settings::default() };
+        assert_eq!(Settings::parse(&s.to_json()).second_line, SecondLine::Sensor2);
+    }
+
+    #[test]
     fn display_choice_is_saved() {
         assert_eq!(Settings::default().display, 0); // the main display's taskbar
         let s = Settings { display: 2, ..Settings::default() };
@@ -165,12 +180,12 @@ mod tests {
 
     #[test]
     fn defaults() {
-        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true });
+        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power });
     }
 
     #[test]
     fn round_trips() {
-        let s = Settings { color: BarColor::White, style: Style::Meters, weight: TextWeight::Bold, auto_update: false, theme: ThemeMode::Dark, display: 0, notify: true };
+        let s = Settings { color: BarColor::White, style: Style::Meters, weight: TextWeight::Bold, auto_update: false, theme: ThemeMode::Dark, display: 0, notify: true, second_line: SecondLine::Power };
         assert_eq!(Settings::parse(&s.to_json()), s);
         assert!(!Settings::parse(r#"{"AutoUpdate": false}"#).auto_update);
         assert!(Settings::parse(r#"{"Color":"Blue"}"#).auto_update); // on unless turned off
@@ -181,13 +196,13 @@ mod tests {
     #[test]
     fn reads_the_old_apps_file() {
         let s = Settings::parse("{\n  \"Color\": \"White\",\n  \"Style\": \"BarsHighestPower\"\n}");
-        assert_eq!(s, Settings { color: BarColor::White, style: Style::BarsHighestPower, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true });
+        assert_eq!(s, Settings { color: BarColor::White, style: Style::BarsHighestPower, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power });
     }
 
     #[test]
     fn bad_values_reset_only_that_setting() {
         let s = Settings::parse(r#"{"Color":"Purple","Style":"Numbers","TextWeight":99}"#);
-        assert_eq!(s, Settings { color: BarColor::Blue, style: Style::Numbers, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true });
+        assert_eq!(s, Settings { color: BarColor::Blue, style: Style::Numbers, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power });
         assert_eq!(Settings::parse("{not json"), Settings::default());
         assert_eq!(Settings::parse(""), Settings::default());
     }

@@ -616,7 +616,7 @@ pub fn paint(canvas: &mut Canvas, settings: Settings, state: &ReadingState, them
                 if style == Style::BarsHighestPower {
                     // The clock's size: two lines like its time and date.
                     side(canvas, &amps_label(highest, &sep), 12.0, 4.0, 18.0);
-                    side(canvas, &watts_label(frame.as_ref().map(|f| f.total_w), &sep), 12.0, 20.0, 18.0);
+                    side(canvas, &second_line_label(settings.second_line, frame.as_ref(), &sep), 12.0, 20.0, 18.0);
                 } else {
                     side(canvas, &amps_label(highest, &sep), 13.0, 0.0, 40.0);
                 }

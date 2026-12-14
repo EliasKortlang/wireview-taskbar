@@ -41,6 +41,7 @@ enum Hit {
     Color(usize),
     Weight(usize),
     Theme(usize),
+    SecondLine(usize),
     /// A display's number; 0 is the main display.
     Display(u8),
     Notify,
@@ -315,6 +316,7 @@ fn act(hit: Hit) {
                     Hit::Theme(i) => s.theme = ThemeMode::ALL[i],
                     Hit::Display(n) => s.display = n,
                     Hit::Notify => s.notify = !s.notify,
+                    Hit::SecondLine(i) => s.second_line = SecondLine::ALL[i],
                     _ => {}
                 }
                 if s != app.settings {
@@ -402,15 +404,15 @@ impl Window {
         })
         .collect();
         let info_h = u(CARD_PAD) + u(20.0) + u(10.0) + info_rows.iter().map(|r| r.2 + u(8.0)).sum::<f32>() - u(8.0) + u(CARD_PAD);
-        let heights = [info_h, u(CARD_PAD) + label_h + u(12.0) + tiles_h + u(CARD_PAD) - u(4.0), row, row, row, row, row, row, row, row];
-        // Page title and the info box, then two groups under headings: Appearance (cards 1-4) and
-        // General (5-9).
+        let heights = [info_h, u(CARD_PAD) + label_h + u(12.0) + tiles_h + u(CARD_PAD) - u(4.0), row, row, row, row, row, row, row, row, row];
+        // Page title and the info box, then two groups under headings: Appearance (cards 1-5) and
+        // General (6-10).
         let title_h = u(40.0);
         let mut tops = Vec::new();
         let mut headings = Vec::new();
         let mut y = u(PAD) + title_h + u(16.0);
         for (i, h) in heights.iter().enumerate() {
-            if i == 1 || i == 5 {
+            if i == 1 || i == 6 {
                 y += u(SECTION_GAP) - u(CARD_GAP);
                 headings.push(y);
                 y += u(HEADING) + u(8.0);
@@ -484,7 +486,11 @@ impl Window {
             c.translate(ox, oy);
             paint(c, Settings { style, ..v.settings }, &v.state, v.theme, &v.separator, s);
             c.translate(0.0, 0.0);
-            if let Some(layout) = c.paragraph(style.menu_name(), TEXT_FONT, 400, SMALL * s, tw) {
+            let name = match style {
+                Style::BarsHighestPower => format!("Bars + highest wire + {}", v.settings.second_line.name().to_lowercase()),
+                _ => style.menu_name().to_string(),
+            };
+            if let Some(layout) = c.paragraph(&name, TEXT_FONT, 400, SMALL * s, tw) {
                 c.draw_layout(&layout, x, tiles_y + th + u(6.0), if selected { p.text } else { p.secondary });
             }
             targets.push((Hit::Style(i), x, tiles_y, x + tw, tiles_y + tiles_h));
@@ -519,25 +525,35 @@ impl Window {
             }
         };
 
-        // 2. Color.
+        // 2. The two-line style's second line: power or a temperature.
         card_box(c, 2);
-        label(c, "Color", 2, None);
+        label(c, "Second line", 2, Some("In the style with two lines"));
+        let lines = SecondLine::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| (l.name().to_string(), None, 400, v.settings.second_line == l, Hit::SecondLine(i)))
+            .collect();
+        radios(c, &mut targets, 2, lines);
+
+        // 3. Color.
+        card_box(c, 3);
+        label(c, "Color", 3, None);
         let colors = BarColor::ALL
             .into_iter()
             .enumerate()
             .map(|(i, bc)| (bc.label(v.taskbar).to_string(), None, 400, v.settings.color == bc, Hit::Color(i)))
             .collect();
-        radios(c, &mut targets, 2, colors);
+        radios(c, &mut targets, 3, colors);
 
-        // 3. Text weight: each option in its own weight.
-        card_box(c, 3);
-        label(c, "Text weight", 3, None);
+        // 4. Text weight: each option in its own weight.
+        card_box(c, 4);
+        label(c, "Text weight", 4, None);
         let weights = TextWeight::MENU_ORDER
             .into_iter()
             .enumerate()
             .map(|(i, wt)| (wt.name().to_string(), None, wt.value(), v.settings.weight == wt, Hit::Weight(i)))
             .collect();
-        radios(c, &mut targets, 3, weights);
+        radios(c, &mut targets, 4, weights);
 
         // Windows 11 toggle switch with "On"/"Off" before it.
         let toggle = |c: &mut Canvas, targets: &mut Vec<(Hit, f32, f32, f32, f32)>, i: usize, on: bool, hit: Hit| {
@@ -557,32 +573,32 @@ impl Window {
             targets.push((hit, x - u(64.0), tops[i], inner_r + u(CARD_PAD), tops[i] + heights[i]));
         };
 
-        // 4. Theme for menus and windows.
-        card_box(c, 4);
-        label(c, "Theme", 4, Some("Menus and windows"));
+        // 5. Theme for menus and windows.
+        card_box(c, 5);
+        label(c, "Theme", 5, Some("Menus and windows"));
         let themes = ThemeMode::ALL
             .into_iter()
             .enumerate()
             .map(|(i, t)| (t.name().to_string(), None, 400, v.settings.theme == t, Hit::Theme(i)))
             .collect();
-        radios(c, &mut targets, 4, themes);
+        radios(c, &mut targets, 5, themes);
 
-        // 5. Which display's taskbar.
-        card_box(c, 5);
+        // 6. Which display's taskbar.
+        card_box(c, 6);
         let shown = if v.other_displays.contains(&v.settings.display) { v.settings.display } else { 0 };
         let mut displays = vec![("Main display".to_string(), None, 400, shown == 0, Hit::Display(0))];
         displays.extend(v.other_displays.iter().map(|&n| (format!("Display {n}"), None, 400, shown == n, Hit::Display(n))));
         let hint = if v.other_displays.is_empty() { "Turn on \"Show my taskbar on all displays\" in Windows for more" } else { "The taskbar that shows the widget" };
-        label(c, "Display", 5, Some(hint));
-        radios(c, &mut targets, 5, displays);
+        label(c, "Display", 6, Some(hint));
+        radios(c, &mut targets, 6, displays);
 
-        // 6. The alarm as a Windows notification, with a test.
-        card_box(c, 6);
-        label(c, "Alarm notification", 6, Some("Important, so it also shows while you game"));
-        toggle(c, &mut targets, 6, v.settings.notify, Hit::Notify);
+        // 7. The alarm as a Windows notification, with a test.
+        card_box(c, 7);
+        label(c, "Alarm notification", 7, Some("Important, so it also shows while you game"));
+        toggle(c, &mut targets, 7, v.settings.notify, Hit::Notify);
         {
             let (bw, bh) = (u(96.0), u(32.0));
-            let (bx, by) = (inner_r - u(40.0) - u(64.0) - u(12.0) - bw, tops[6] + ((heights[6] - bh) / 2.0).round());
+            let (bx, by) = (inner_r - u(40.0) - u(64.0) - u(12.0) - bw, tops[7] + ((heights[7] - bh) / 2.0).round());
             let st = state(Hit::TestAlarm);
             c.fill_round_rect(bx, by, bw, bh, u(4.0), p.button[st]);
             c.stroke_round_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);
@@ -590,27 +606,27 @@ impl Window {
             targets.push((Hit::TestAlarm, bx, by, bx + bw, by + bh));
         }
 
-        // 7. Start with Windows.
-        card_box(c, 7);
-        label(c, "Start with Windows", 7, Some("Show the widget after you sign in"));
-        toggle(c, &mut targets, 7, v.autostart, Hit::Autostart);
-
-        // 8. Automatic updates.
+        // 8. Start with Windows.
         card_box(c, 8);
-        label(c, "Update automatically", 8, Some("Install new versions from GitHub by itself"));
-        toggle(c, &mut targets, 8, v.settings.auto_update, Hit::AutoUpdate);
+        label(c, "Start with Windows", 8, Some("Show the widget after you sign in"));
+        toggle(c, &mut targets, 8, v.autostart, Hit::Autostart);
 
-        // 9. Version and "Check for updates".
+        // 9. Automatic updates.
         card_box(c, 9);
+        label(c, "Update automatically", 9, Some("Install new versions from GitHub by itself"));
+        toggle(c, &mut targets, 9, v.settings.auto_update, Hit::AutoUpdate);
+
+        // 10. Version and "Check for updates".
+        card_box(c, 10);
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
         let status = if v.checking { "Checking for updates…".to_string() } else { v.status.clone() };
         if status.is_empty() {
-            label(c, &version, 9, None);
+            label(c, &version, 10, None);
         } else {
-            label(c, &version, 9, Some(&status));
+            label(c, &version, 10, Some(&status));
         }
         let (bw, bh) = (u(160.0), u(32.0));
-        let (bx, by) = (inner_r - bw, tops[9] + ((heights[9] - bh) / 2.0).round());
+        let (bx, by) = (inner_r - bw, tops[10] + ((heights[10] - bh) / 2.0).round());
         let st = state(Hit::CheckNow);
         c.fill_round_rect(bx, by, bw, bh, u(4.0), p.button[st]);
         c.stroke_round_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);

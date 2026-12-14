@@ -276,6 +276,46 @@ pub fn amps_label(current_a: Option<f64>, sep: &str) -> String {
     current_a.map_or("—".into(), |a| format!("{} A", number(a, 1, sep)))
 }
 
+/// What the two-line style shows under the highest wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecondLine {
+    Power,
+    /// The hotter of the WireView's own sensors at the input and output connector.
+    Connector,
+    /// The external sensors that come with the WireView Pro II (10k NTC, on 5 and 20 cm cables).
+    Sensor1,
+    Sensor2,
+}
+
+impl SecondLine {
+    pub const ALL: [SecondLine; 4] = [SecondLine::Power, SecondLine::Connector, SecondLine::Sensor1, SecondLine::Sensor2];
+    pub fn name(self) -> &'static str {
+        match self {
+            SecondLine::Power => "Power",
+            SecondLine::Connector => "Connector",
+            SecondLine::Sensor1 => "Sensor 1",
+            SecondLine::Sensor2 => "Sensor 2",
+        }
+    }
+}
+
+/// An external sensor's reading, or None when it isn't plugged in (the WireView then reports -100 °C).
+pub fn probe(t: f64) -> Option<f64> {
+    (t > -50.0 && t < 150.0).then_some(t)
+}
+
+/// The second line's text, as "456 W" or "41 °C"; "—" without a reading.
+pub fn second_line_label(choice: SecondLine, frame: Option<&Frame>, sep: &str) -> String {
+    let Some(f) = frame else { return "—".into() };
+    let temp = match choice {
+        SecondLine::Power => return watts_label(Some(f.total_w), sep),
+        SecondLine::Connector => Some(f.temps_c[0].max(f.temps_c[1])),
+        SecondLine::Sensor1 => probe(f.temps_c[2]),
+        SecondLine::Sensor2 => probe(f.temps_c[3]),
+    };
+    temp.map_or("—".into(), |t| format!("{} °C", number(t, 0, sep)))
+}
+
 pub fn watts_label(watts: Option<f64>, sep: &str) -> String {
     watts.map_or("—".into(), |w| format!("{} W", number(w, 0, sep)))
 }
@@ -310,8 +350,8 @@ pub fn tooltip_lines(frame: Option<&Frame>, imbalance: bool, sep: &str) -> Vec<S
     lines.push(format!("Temp in/out: {} / {} °C", number(f.temps_c[0], 1, sep), number(f.temps_c[1], 1, sep)));
     // Unplugged external probes read -100 °C; anything outside this range is not a real probe.
     for (i, &t) in f.temps_c.iter().enumerate().skip(2) {
-        if t > -50.0 && t < 150.0 {
-            lines.push(format!("Ext {}: {} °C", i - 1, number(t, 1, sep)));
+        if let Some(t) = probe(t) {
+            lines.push(format!("Sensor {}: {} °C", i - 1, number(t, 1, sep)));
         }
     }
     lines
@@ -567,6 +607,28 @@ mod tests {
         let alarm = tooltip_lines(Some(&f), true, ",");
         assert_eq!(alarm[0], "Current imbalance: check the power connector");
         assert_eq!(tooltip_lines(None, false, ","), vec!["WireView Pro II: not found or port busy"]);
+    }
+
+    fn with_probes(temps: [f64; 4]) -> Frame {
+        Frame { current_a: [1.0; 6], voltage_v: [12.0; 6], total_w: 456.4, temps_c: temps, fault: 0 }
+    }
+
+    #[test]
+    fn plugged_in_sensors_are_listed_by_name() {
+        let f = with_probes([30.0, 35.0, 41.26, -100.0]);
+        let lines = tooltip_lines(Some(&f), false, ",");
+        assert_eq!(lines.last().unwrap(), "Sensor 1: 41,3 °C");
+        assert_eq!(lines.len(), 9); // sensor 2 isn't plugged in
+    }
+
+    #[test]
+    fn second_line_shows_power_or_a_temperature() {
+        let f = with_probes([30.4, 35.6, 41.26, -100.0]);
+        assert_eq!(second_line_label(SecondLine::Power, Some(&f), ","), "456 W");
+        assert_eq!(second_line_label(SecondLine::Connector, Some(&f), ","), "36 °C"); // the hotter of in and out
+        assert_eq!(second_line_label(SecondLine::Sensor1, Some(&f), ","), "41 °C");
+        assert_eq!(second_line_label(SecondLine::Sensor2, Some(&f), ","), "—"); // not plugged in
+        assert_eq!(second_line_label(SecondLine::Connector, None, ","), "—");
     }
 
     /// Writes res/icon.ico: `cargo test write_icon -- --ignored`.
