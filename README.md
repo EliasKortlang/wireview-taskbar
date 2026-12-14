@@ -1,19 +1,59 @@
-# WireView Taskbar
+<p align="center">
+  <img src="docs/images/logo.png" width="96" alt="WireView Taskbar logo">
+</p>
 
-Shows the per-wire current of a Thermal Grizzly WireView Pro II on the Windows 11 taskbar.
+<h1 align="center">WireView Taskbar</h1>
+
+<p align="center">
+  The current on every 12V-2x6 wire, right on your Windows 11 taskbar.<br>
+  A small, native widget for the Thermal Grizzly WireView Pro II.
+</p>
+
+<p align="center">
+  <img src="docs/images/styles.png" alt="The six widget styles on the taskbar">
+</p>
+
+## Features ✨
+
+- **Lives on the taskbar**, just left of the clock, and hides with it when you go fullscreen.
+- **Six styles**: bars with the highest wire, numbers for all six wires, stacked meters, bars with
+  power, a graph of the last minute, or just a status dot.
+- **Second line** of your choice: power, connector temperature or one of the two external sensors.
+- **Hover for everything**: the current and voltage of each wire, the total power and the
+  temperatures, with an optional blurred background.
+- **Warns you**: the widget turns your warning color when the WireView reports a current imbalance,
+  and an alarm notification shows even while you game.
+- **Your colors**: pick any color for the widget and for the warning, or your Windows accent color.
+- **Feels like Windows 11**: Fluent icons, Mica, light and dark theme, 14 languages.
+- **Light**: one small Rust program, no runtime, a few MB of memory.
+- **Installs per user** without administrator rights and updates itself.
+
+<p align="center">
+  <img src="docs/images/hover.png" alt="The hover box with all values">
+</p>
+
+## Settings
+
+Right-click the widget and choose Settings. Double-click it to open the WireView app.
+
+<p align="center">
+  <img src="docs/images/settings.png" width="720" alt="Settings: style, second line and color">
+</p>
+
+<p align="center">
+  <img src="docs/images/settings-colors.png" width="720" alt="Settings: warning color, text weight, theme and blur">
+</p>
+
+| Color | Meaning |
+| --- | --- |
+| Your color | The current is spread evenly over the six 12 V wires. |
+| Warning color | Some wires carry much more current than others: the WireView's own alarm. |
+| Grey | The WireView isn't connected, or another app is using it. |
 
 ## Install
 
 Download `WireViewTaskbar-Setup.exe` from the latest release and run it. It installs for your user
-only (no administrator rights) and starts the widget just left of the clock.
-
-Hover over the widget for all values. Right-click it for the settings: style, the second line (power,
-connector temperature or one of the two external temperature sensors), color, text weight,
-theme (System, Light or Dark), which display's taskbar, the alarm notification,
-starting with Windows and updates. Red means the WireView reports a current imbalance. Grey means it
-can't be read right now. Double-click the widget to open the WireView app.
-
-The widget updates itself from this repository's releases. Remove it in Settings > Apps.
+only and starts the widget right away. Remove it in Settings > Apps > Installed apps.
 
 ## Build
 
