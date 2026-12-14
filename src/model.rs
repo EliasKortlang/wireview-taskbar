@@ -11,6 +11,49 @@ pub enum BarColor {
     Accent,
 }
 
+/// Readings kept for the graph in the hover box: one a second, the last minute.
+pub const HISTORY: usize = 60;
+
+/// Each wire's line in a `w` x `h` graph of the last HISTORY readings, newest at the right edge, 0 A at
+/// the bottom and `top_a` at the top. A missing reading breaks the line, so each wire is a list of runs.
+pub fn graph_lines(history: &[Option<[f64; 6]>], w: f32, h: f32, top_a: f64) -> Vec<Vec<Vec<(f32, f32)>>> {
+    let first_slot = HISTORY.saturating_sub(history.len());
+    let skip = history.len().saturating_sub(HISTORY);
+    let x = |slot: usize| w * slot as f32 / (HISTORY - 1) as f32;
+    let y = |a: f64| h - h * (a / top_a).clamp(0.0, 1.0) as f32;
+    (0..6)
+        .map(|wire| {
+            let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
+            let mut open = false;
+            for (i, reading) in history.iter().skip(skip).enumerate() {
+                match reading {
+                    Some(r) => {
+                        let p = (x(first_slot + i), y(r[wire]));
+                        if open {
+                            runs.last_mut().unwrap().push(p);
+                        } else {
+                            runs.push(vec![p]);
+                            open = true;
+                        }
+                    }
+                    None => open = false,
+                }
+            }
+            runs
+        })
+        .collect()
+}
+
+/// The graph's top: the first of 1, 2, 5, 10, 15, 20 ... A at or above the highest reading, so the lines
+/// fill the graph at idle as well as under load.
+pub fn graph_top(history: &[Option<[f64; 6]>]) -> f64 {
+    let peak = history.iter().flatten().flat_map(|r| r.iter().copied()).fold(0.0, f64::max);
+    match [1.0, 2.0, 5.0, 10.0].into_iter().find(|&t| peak <= t) {
+        Some(t) => t,
+        None => (peak / 5.0).ceil() * 5.0,
+    }
+}
+
 /// The number Windows gives a display ("\\.\DISPLAY2" is 2), as in Settings > Display.
 pub fn display_number(device: &str) -> Option<u8> {
     device.strip_prefix("\\\\.\\DISPLAY")?.parse().ok()
@@ -243,6 +286,15 @@ pub fn short_label(current_a: Option<f64>, sep: &str) -> String {
 }
 
 /// The hover text: the alarm, every wire's current and voltage, total power and temperatures.
+/// The status dot's hover box: just the graph, with a line only for an alarm or a missing reading.
+pub fn dot_tooltip_lines(frame: Option<&Frame>, imbalance: bool, sep: &str) -> Vec<String> {
+    match frame {
+        None => tooltip_lines(None, imbalance, sep),
+        Some(_) if imbalance => vec!["Current imbalance: check the power connector".into()],
+        Some(_) => Vec::new(),
+    }
+}
+
 pub fn tooltip_lines(frame: Option<&Frame>, imbalance: bool, sep: &str) -> Vec<String> {
     let Some(f) = frame else {
         return vec!["WireView Pro II: not found or port busy".into()];
@@ -346,6 +398,37 @@ pub fn hide_for_fullscreen(notification_state: Option<i32>, on_taskbar_monitor: 
 mod tests {
     use super::*;
     use crate::device::tests::frame_bytes;
+
+    #[test]
+    fn dot_hover_shows_only_the_graph_unless_something_is_wrong() {
+        let f = Frame { current_a: [1.0; 6], voltage_v: [12.0; 6], total_w: 72.0, temps_c: [30.0; 4], fault: 0 };
+        assert!(dot_tooltip_lines(Some(&f), false, ",").is_empty());
+        assert_eq!(dot_tooltip_lines(Some(&f), true, ","), vec!["Current imbalance: check the power connector".to_string()]);
+        assert_eq!(dot_tooltip_lines(None, false, ","), tooltip_lines(None, false, ","));
+    }
+
+    #[test]
+    fn graph_puts_the_newest_reading_at_the_right() {
+        let mut h = [None; 3].to_vec();
+        h[0] = Some([5.0; 6]);
+        h[2] = Some([10.0, 0.0, 5.0, 5.0, 5.0, 5.0]);
+        // 3 readings in a 60-slot, 118 x 50 graph: slots 57, 58 and 59, 2 px apart.
+        let lines = graph_lines(&h, 118.0, 50.0, 10.0);
+        assert_eq!(lines.len(), 6);
+        // The gap (no reading) splits each wire's line in two single points.
+        assert_eq!(lines[0], vec![vec![(114.0, 25.0)], vec![(118.0, 0.0)]]);
+        assert_eq!(lines[1][1], vec![(118.0, 50.0)]);
+    }
+
+    #[test]
+    fn graph_scale_steps_up_with_the_highest_reading() {
+        assert_eq!(graph_top(&[Some([0.56; 6])]), 1.0); // idle: the lines still fill the graph
+        assert_eq!(graph_top(&[Some([1.0; 6])]), 1.0);
+        assert_eq!(graph_top(&[Some([3.0; 6])]), 5.0);
+        assert_eq!(graph_top(&[Some([8.2; 6])]), 10.0);
+        assert_eq!(graph_top(&[Some([3.0, 12.4, 0.0, 0.0, 0.0, 0.0]), None]), 15.0);
+        assert_eq!(graph_top(&[]), 1.0);
+    }
 
     #[test]
     fn display_numbers_come_from_the_device_name() {

@@ -43,6 +43,8 @@ enum Hit {
     Theme(usize),
     /// A display's number; 0 is the main display.
     Display(u8),
+    Notify,
+    TestAlarm,
     Autostart,
     AutoUpdate,
     CheckNow,
@@ -56,7 +58,10 @@ struct Window {
     pressed: Option<Hit>,
     tracking: bool,
     targets: Vec<(Hit, f32, f32, f32, f32)>,
+    /// The whole page's height; the window shows `view` of it, scrolled down by `scroll`.
     height: i32,
+    view: i32,
+    scroll: f32,
 }
 
 thread_local! {
@@ -142,12 +147,13 @@ pub fn open() {
         };
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         WINDOW.with(|w| {
-            *w.borrow_mut() = Some(Window { hwnd, canvas, scale, hover: None, pressed: None, tracking: false, targets: Vec::new(), height: 0 })
+            *w.borrow_mut() = Some(Window { hwnd, canvas, scale, hover: None, pressed: None, tracking: false, targets: Vec::new(), height: 0, view: 0, scroll: 0.0 })
         });
         apply_theme(hwnd);
         with(|w| {
             w.draw();
             w.resize(None);
+            w.draw(); // now that the window's height is known: the scroll indicator
         });
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -182,12 +188,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             with(|w| {
                 let mut r = RECT::default();
                 let _ = GetClientRect(hwnd, &mut r);
-                let _ = BitBlt(dc, 0, 0, r.right, r.bottom, w.canvas.dc(), 0, 0, SRCCOPY);
+                let _ = BitBlt(dc, 0, 0, r.right, r.bottom, w.canvas.dc(), 0, w.scroll as i32, SRCCOPY);
             });
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEWHEEL => {
+            let notches = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+            with(|w| {
+                let before = w.scroll;
+                w.scroll -= notches * px(64.0, w.scale) as f32;
+                w.draw();
+                if w.scroll != before {
+                    // What's under the mouse has moved.
+                    let mut p = POINT::default();
+                    let _ = GetCursorPos(&mut p);
+                    let _ = ScreenToClient(hwnd, &mut p);
+                    w.hover = w.hit(p.x as f32, p.y as f32);
+                    w.draw();
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let (x, y) = point();
             with(|w| {
@@ -247,6 +270,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 w.scale = (wparam.0 & 0xFFFF) as f32 / 96.0;
                 w.draw();
                 w.resize(Some(suggested));
+                w.draw();
             });
             LRESULT(0)
         }
@@ -271,6 +295,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 fn act(hit: Hit) {
     match hit {
         Hit::Autostart => set_autostart(!autostart_enabled()),
+        Hit::TestAlarm => {
+            let _ = crate::alarm::show(
+                "Test: current imbalance on the GPU power cable",
+                "This is how WireView Taskbar warns you when the WireView raises its imbalance alarm.",
+            );
+        }
         Hit::CheckNow => {
             with_app(|app| app.check_for_updates(true));
         }
@@ -284,6 +314,7 @@ fn act(hit: Hit) {
                     Hit::AutoUpdate => s.auto_update = !s.auto_update,
                     Hit::Theme(i) => s.theme = ThemeMode::ALL[i],
                     Hit::Display(n) => s.display = n,
+                    Hit::Notify => s.notify = !s.notify,
                     _ => {}
                 }
                 if s != app.settings {
@@ -300,17 +331,27 @@ fn act(hit: Hit) {
 
 impl Window {
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        let y = y + self.scroll;
         self.targets.iter().find(|(_, l, t, r, b)| x >= *l && x < *r && y >= *t && y < *b).map(|t| t.0)
     }
 
-    fn resize(&self, suggested: Option<RECT>) {
-        let (w, h) = (px(WIDTH, self.scale), self.height);
+    fn resize(&mut self, suggested: Option<RECT>) {
+        let w = px(WIDTH, self.scale);
         unsafe {
+            // As tall as the page, but no taller than the screen allows; the rest scrolls.
+            let dpi = (self.scale * 96.0).round() as u32;
+            let mut frame = RECT::default();
+            let _ = AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE(0), dpi);
+            let screen = if IsWindowVisible(self.hwnd).as_bool() { win::monitor_of(self.hwnd) } else { win::monitor_of(win::find("Shell_TrayWnd")) };
+            let work = win::monitor_rect(screen, true).unwrap_or_default();
+            let room = work.height() - (frame.bottom - frame.top) - px(32.0, self.scale);
+            self.view = self.height.min(room.max(px(200.0, self.scale)));
+            let h = self.view;
             let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
-            let _ = AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), (self.scale * 96.0).round() as u32);
+            let _ = AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), dpi);
             let (ow, oh) = (r.right - r.left, r.bottom - r.top);
             let (x, y) = match suggested {
-                Some(s) => (s.left, s.top),
+                Some(s) => (s.left, s.top.min(work.bottom - oh).max(work.top)),
                 None => {
                     // Centred on the screen with the taskbar.
                     let work = win::monitor_rect(win::monitor_of(win::find("Shell_TrayWnd")), true).unwrap_or_default();
@@ -361,9 +402,9 @@ impl Window {
         })
         .collect();
         let info_h = u(CARD_PAD) + u(20.0) + u(10.0) + info_rows.iter().map(|r| r.2 + u(8.0)).sum::<f32>() - u(8.0) + u(CARD_PAD);
-        let heights = [info_h, u(CARD_PAD) + label_h + u(12.0) + tiles_h + u(CARD_PAD) - u(4.0), row, row, row, row, row, row, row];
+        let heights = [info_h, u(CARD_PAD) + label_h + u(12.0) + tiles_h + u(CARD_PAD) - u(4.0), row, row, row, row, row, row, row, row];
         // Page title and the info box, then two groups under headings: Appearance (cards 1-4) and
-        // General (5-8).
+        // General (5-9).
         let title_h = u(40.0);
         let mut tops = Vec::new();
         let mut headings = Vec::new();
@@ -379,6 +420,9 @@ impl Window {
         }
         let height = (y - u(CARD_GAP) + u(PAD)) as i32;
         self.height = height;
+        let max_scroll = if self.view > 0 { (height - self.view).max(0) as f32 } else { 0.0 };
+        self.scroll = self.scroll.clamp(0.0, max_scroll).round();
+        let (scroll, view) = (self.scroll, self.view as f32);
         if self.canvas.begin(w as i32, height, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }).is_err() {
             return;
         }
@@ -532,33 +576,55 @@ impl Window {
         label(c, "Display", 5, Some(hint));
         radios(c, &mut targets, 5, displays);
 
-        // 6. Start with Windows.
+        // 6. The alarm as a Windows notification, with a test.
         card_box(c, 6);
-        label(c, "Start with Windows", 6, Some("Show the widget after you sign in"));
-        toggle(c, &mut targets, 6, v.autostart, Hit::Autostart);
+        label(c, "Alarm notification", 6, Some("Important, so it also shows while you game"));
+        toggle(c, &mut targets, 6, v.settings.notify, Hit::Notify);
+        {
+            let (bw, bh) = (u(96.0), u(32.0));
+            let (bx, by) = (inner_r - u(40.0) - u(64.0) - u(12.0) - bw, tops[6] + ((heights[6] - bh) / 2.0).round());
+            let st = state(Hit::TestAlarm);
+            c.fill_round_rect(bx, by, bw, bh, u(4.0), p.button[st]);
+            c.stroke_round_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);
+            c.text("Send test", TEXT_FONT, 400, FONT * s, bx, by, bw, bh, Align::Center, p.text);
+            targets.push((Hit::TestAlarm, bx, by, bx + bw, by + bh));
+        }
 
-        // 7. Automatic updates.
+        // 7. Start with Windows.
         card_box(c, 7);
-        label(c, "Update automatically", 7, Some("Install new versions from GitHub by itself"));
-        toggle(c, &mut targets, 7, v.settings.auto_update, Hit::AutoUpdate);
+        label(c, "Start with Windows", 7, Some("Show the widget after you sign in"));
+        toggle(c, &mut targets, 7, v.autostart, Hit::Autostart);
 
-        // 8. Version and "Check for updates".
+        // 8. Automatic updates.
         card_box(c, 8);
+        label(c, "Update automatically", 8, Some("Install new versions from GitHub by itself"));
+        toggle(c, &mut targets, 8, v.settings.auto_update, Hit::AutoUpdate);
+
+        // 9. Version and "Check for updates".
+        card_box(c, 9);
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
         let status = if v.checking { "Checking for updates…".to_string() } else { v.status.clone() };
         if status.is_empty() {
-            label(c, &version, 8, None);
+            label(c, &version, 9, None);
         } else {
-            label(c, &version, 8, Some(&status));
+            label(c, &version, 9, Some(&status));
         }
         let (bw, bh) = (u(160.0), u(32.0));
-        let (bx, by) = (inner_r - bw, tops[8] + ((heights[8] - bh) / 2.0).round());
+        let (bx, by) = (inner_r - bw, tops[9] + ((heights[9] - bh) / 2.0).round());
         let st = state(Hit::CheckNow);
         c.fill_round_rect(bx, by, bw, bh, u(4.0), p.button[st]);
         c.stroke_round_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);
         c.text("\u{E895}", ICON_FONT, 400, u(14.0), bx + u(12.0), by, u(16.0), bh, Align::Center, p.text);
         c.text("Check for updates", TEXT_FONT, 400, FONT * s, bx + u(34.0), by, bw - u(40.0), bh, Align::Left, p.text);
         targets.push((Hit::CheckNow, bx, by, bx + bw, by + bh));
+
+        // A thin Windows 11 scroll indicator when the page is taller than the window.
+        if max_scroll > 0.0 {
+            let track = view - 2.0 * u(4.0);
+            let thumb = (track * view / height as f32).max(u(24.0));
+            let ty = scroll + u(4.0) + (track - thumb) * scroll / max_scroll;
+            c.fill_round_rect(w - u(6.0), ty, u(2.0), thumb, u(1.0), p.secondary);
+        }
 
         self.targets = targets;
         if self.canvas.end().is_ok() {

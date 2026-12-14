@@ -155,6 +155,22 @@ impl Canvas {
         }
     }
 
+    /// Connected straight lines through `points`, offset by (x, y).
+    pub fn polyline(&self, points: &[(f32, f32)], x: f32, y: f32, stroke: D2D1_COLOR_F, width: f32) {
+        unsafe {
+            let Ok(brush) = self.target.CreateSolidColorBrush(&stroke, None) else { return };
+            let p = |(px, py): (f32, f32)| D2D_POINT_2F { x: x + px, y: y + py };
+            if points.len() == 1 {
+                // A lone reading between gaps: a short dash, so it still shows.
+                let (a, b) = (points[0], points[0]);
+                self.target.DrawLine(p((a.0 - width, a.1)), p((b.0 + width, b.1)), &brush, width, None);
+            }
+            for pair in points.windows(2) {
+                self.target.DrawLine(p(pair[0]), p(pair[1]), &brush, width, None);
+            }
+        }
+    }
+
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, fill: D2D1_COLOR_F, edge: D2D1_COLOR_F, edge_width: f32) {
         unsafe {
             let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r };
@@ -311,6 +327,34 @@ impl Canvas {
             return &[];
         }
         unsafe { std::slice::from_raw_parts(self.bits, (self.size.0 * self.size.1 * 4) as usize) }
+    }
+}
+
+/// Saves the app icon as a PNG file (for the notifications, which want an image file).
+pub fn save_icon_png(path: &std::path::Path, size: i32) -> Result<()> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::*;
+    let mut c = Canvas::new()?;
+    c.begin(size, size, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })?;
+    c.app_icon(0.0, 0.0, size);
+    c.end()?;
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let bitmap = wic.CreateBitmapFromMemory(size as u32, size as u32, &GUID_WICPixelFormat32bppPBGRA, (size * 4) as u32, c.pixels())?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(&HSTRING::from(path.as_os_str()), windows::Win32::Foundation::GENERIC_WRITE.0)?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame: Option<IWICBitmapFrameEncode> = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.ok_or_else(windows::core::Error::empty)?;
+        frame.Initialize(None)?;
+        frame.SetSize(size as u32, size as u32)?;
+        let mut format = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut format)?;
+        frame.WriteSource(&bitmap, std::ptr::null())?;
+        frame.Commit()?;
+        encoder.Commit()
     }
 }
 

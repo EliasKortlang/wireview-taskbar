@@ -1,12 +1,20 @@
 //! The hover box, drawn like Windows 11's: rounded, soft shadow, in the taskbar's light or dark mode.
 
-use crate::model::{px, Rect, Rgb, RED};
+use crate::model::{graph_lines, graph_top, px, Rect, Rgb, RED};
 use crate::render::{color, Align, Canvas, TEXT_FONT};
 use crate::win;
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// The graph shown under the values when the widget is only a status dot.
+pub struct Graph {
+    pub history: Vec<Option<[f64; 6]>>,
+    /// The widget's color, for the wire with the most current.
+    pub color: Rgb,
+    pub imbalance: bool,
+}
 
 unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -59,13 +67,13 @@ impl Tip {
     }
 
     /// Shows the box above the widget, centred on the mouse.
-    pub fn show(&mut self, lines: &[String], scale: f32, widget: Rect, dark: bool) {
+    pub fn show(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, widget: Rect, dark: bool) {
         let mut cursor = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
         }
         self.anchor = Some((widget, cursor.x));
-        self.draw(lines, scale, dark);
+        self.draw(lines, graph, scale, dark);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -74,9 +82,9 @@ impl Tip {
     }
 
     /// New values while it's open.
-    pub fn update(&mut self, lines: &[String], scale: f32, dark: bool) {
+    pub fn update(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, dark: bool) {
         if self.shown {
-            self.draw(lines, scale, dark);
+            self.draw(lines, graph, scale, dark);
         }
     }
 
@@ -92,7 +100,7 @@ impl Tip {
         self.shown = false;
     }
 
-    fn draw(&mut self, lines: &[String], scale: f32, dark: bool) {
+    fn draw(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, dark: bool) {
         let Some((widget, cursor_x)) = self.anchor else { return };
         let (background, border, ink) = if dark {
             (Rgb(44, 44, 44), Rgb(70, 70, 70), Rgb(255, 255, 255))
@@ -105,14 +113,19 @@ impl Tip {
         let radius = px(6.0, scale) as f32;
 
         let mut text_w: f32 = 0.0;
-        let mut line_h: f32 = 0.0;
+        let mut line_h: f32 = self.canvas.measure("Wire", TEXT_FONT, 400, font).1;
         for line in lines {
             let (w, h) = self.canvas.measure(line, TEXT_FONT, 400, font);
             text_w = text_w.max(w);
             line_h = line_h.max(h);
         }
-        let box_w = (text_w + 2.0 * pad_x).ceil() as i32;
-        let box_h = (line_h * lines.len() as f32 + 2.0 * pad_y).ceil() as i32;
+        // The graph: a caption line, then the lines themselves.
+        let (graph_w, graph_h) = (text_w.max(px(200.0, scale) as f32), px(48.0, scale) as f32);
+        let gap = if lines.is_empty() { 0.0 } else { px(8.0, scale) as f32 };
+        let graph_block = if graph.is_some() { gap + line_h + graph_h } else { 0.0 };
+        let content_w = if graph.is_some() { graph_w } else { text_w };
+        let box_w = (content_w + 2.0 * pad_x).ceil() as i32;
+        let box_h = (line_h * lines.len() as f32 + graph_block + 2.0 * pad_y).ceil() as i32;
         let (w, h) = (box_w + 2 * shadow, box_h + 2 * shadow);
 
         // Above the widget, centred on the mouse, kept on the screen.
@@ -139,6 +152,37 @@ impl Tip {
             let c = if i == 0 && line.starts_with("Current imbalance") { RED } else { ink };
             let y = sy + pad_y + i as f32 * line_h;
             self.canvas.text(line, TEXT_FONT, 400, font, sx + pad_x, y, text_w + 1.0, line_h, Align::Left, color(c, 1.0));
+        }
+        if let Some(g) = graph {
+            let gx = sx + pad_x;
+            let cap_y = sy + pad_y + lines.len() as f32 * line_h + gap;
+            let top = graph_top(&g.history);
+            let faint = color(ink, 0.45);
+            self.canvas.text("Last minute, per wire", TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Left, faint);
+            self.canvas.text(&format!("{} A", top), TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Right, faint);
+            let gy = cap_y + line_h;
+            // Grid: the bottom (0 A) and halfway.
+            self.canvas.fill_round_rect(gx, gy + graph_h - 1.0, graph_w, 1.0, 0.0, color(ink, 0.18));
+            self.canvas.fill_round_rect(gx, gy + (graph_h / 2.0).round(), graph_w, 1.0, 0.0, color(ink, 0.08));
+            let wires = graph_lines(&g.history, graph_w, graph_h - 1.0, top);
+            // The wire with the most current now stands out; the others stay in the background.
+            let newest = g.history.iter().rev().flatten().next();
+            let hi = newest.map(|r| (0..6).fold(0, |b, i| if r[i] > r[b] { i } else { b }));
+            let line_w = px(1.0, scale).max(1) as f32;
+            for (i, runs) in wires.iter().enumerate() {
+                if Some(i) == hi {
+                    continue;
+                }
+                for run in runs {
+                    self.canvas.polyline(run, gx, gy, color(ink, 0.35), line_w);
+                }
+            }
+            if let Some(i) = hi {
+                let c = if g.imbalance { RED } else { g.color };
+                for run in &wires[i] {
+                    self.canvas.polyline(run, gx, gy, color(c, 1.0), line_w * 1.5);
+                }
+            }
         }
         if self.canvas.end().is_ok() {
             self.canvas.present(self.hwnd, box_x - shadow, box_y - shadow);

@@ -17,12 +17,21 @@ pub struct Settings {
     pub theme: ThemeMode,
     /// The display whose taskbar shows the widget; 0 is the main display.
     pub display: u8,
+    /// A Windows notification when the imbalance alarm goes off.
+    pub notify: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0 }
+        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true }
     }
+}
+
+/// A true/false value; anything but false (or a missing key) counts as true.
+fn flag(json: &str, key: &str) -> bool {
+    let Some(i) = json.find(&format!("\"{key}\"")) else { return true };
+    let after = json[i + key.len() + 2..].trim_start().strip_prefix(':').unwrap_or("").trim_start();
+    !after.starts_with("false")
 }
 
 impl Settings {
@@ -52,22 +61,21 @@ impl Settings {
         if let Some(v) = string_value(json, "Display") {
             s.display = v.strip_prefix("Display ").and_then(|n| n.parse().ok()).unwrap_or(0);
         }
-        if let Some(i) = json.find("\"AutoUpdate\"") {
-            let after = json[i + 12..].trim_start().strip_prefix(':').unwrap_or("").trim_start();
-            s.auto_update = !after.starts_with("false");
-        }
+        s.auto_update = flag(json, "AutoUpdate");
+        s.notify = flag(json, "AlarmNotification");
         s
     }
 
     pub fn to_json(self) -> String {
         format!(
-            "{{\n  \"Color\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\"\n}}\n",
+            "{{\n  \"Color\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {}\n}}\n",
             self.color.name(),
             self.style.name(),
             self.weight.name(),
             self.auto_update,
             self.theme.name(),
-            if self.display == 0 { "Main".to_string() } else { format!("Display {}", self.display) }
+            if self.display == 0 { "Main".to_string() } else { format!("Display {}", self.display) },
+            self.notify
         )
     }
 
@@ -138,6 +146,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn alarm_notification_is_on_unless_turned_off() {
+        assert!(Settings::default().notify);
+        assert!(Settings::parse("{}").notify);
+        let off = Settings { notify: false, ..Settings::default() };
+        assert!(!Settings::parse(&off.to_json()).notify);
+    }
+
+    #[test]
     fn display_choice_is_saved() {
         assert_eq!(Settings::default().display, 0); // the main display's taskbar
         let s = Settings { display: 2, ..Settings::default() };
@@ -149,12 +165,12 @@ mod tests {
 
     #[test]
     fn defaults() {
-        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0 });
+        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true });
     }
 
     #[test]
     fn round_trips() {
-        let s = Settings { color: BarColor::White, style: Style::Meters, weight: TextWeight::Bold, auto_update: false, theme: ThemeMode::Dark, display: 0 };
+        let s = Settings { color: BarColor::White, style: Style::Meters, weight: TextWeight::Bold, auto_update: false, theme: ThemeMode::Dark, display: 0, notify: true };
         assert_eq!(Settings::parse(&s.to_json()), s);
         assert!(!Settings::parse(r#"{"AutoUpdate": false}"#).auto_update);
         assert!(Settings::parse(r#"{"Color":"Blue"}"#).auto_update); // on unless turned off
@@ -165,13 +181,13 @@ mod tests {
     #[test]
     fn reads_the_old_apps_file() {
         let s = Settings::parse("{\n  \"Color\": \"White\",\n  \"Style\": \"BarsHighestPower\"\n}");
-        assert_eq!(s, Settings { color: BarColor::White, style: Style::BarsHighestPower, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0 });
+        assert_eq!(s, Settings { color: BarColor::White, style: Style::BarsHighestPower, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true });
     }
 
     #[test]
     fn bad_values_reset_only_that_setting() {
         let s = Settings::parse(r#"{"Color":"Purple","Style":"Numbers","TextWeight":99}"#);
-        assert_eq!(s, Settings { color: BarColor::Blue, style: Style::Numbers, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0 });
+        assert_eq!(s, Settings { color: BarColor::Blue, style: Style::Numbers, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true });
         assert_eq!(Settings::parse("{not json"), Settings::default());
         assert_eq!(Settings::parse(""), Settings::default());
     }

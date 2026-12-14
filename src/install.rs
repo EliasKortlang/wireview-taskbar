@@ -61,6 +61,8 @@ pub fn uninstall() {
     }
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(crate::wireview_app::KEY));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(format!(r"Software\Classes\AppUserModelId\{}", crate::alarm::APP_ID)));
     }
     // Windows (search, antivirus) can hold the folder for a moment: delete the file, then the folder, retrying.
     if let Some(file) = Settings::path() {
@@ -79,6 +81,7 @@ pub fn uninstall() {
     if exe.parent() != Some(dir.as_path()) {
         return;
     }
+    let _ = std::fs::remove_file(dir.join(crate::alarm::ICON_FILE));
     let command = format!(
         "cmd.exe /d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{}\" & rd \"{}\"",
         exe.display(),
@@ -128,7 +131,7 @@ fn create_shortcut(exe: &std::path::Path) -> windows::core::Result<()> {
     }
 }
 
-fn set_string(key: &str, name: &str, value: &str) {
+pub fn set_string(key: &str, name: &str, value: &str) {
     let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), REG_SZ.0, Some(wide.as_ptr() as *const _), (wide.len() * 2) as u32);

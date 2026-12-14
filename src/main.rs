@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod alarm;
 mod device;
 mod install;
 mod menu;
@@ -14,6 +15,7 @@ mod tooltip;
 mod update;
 mod widget;
 mod win;
+mod wireview_app;
 
 use device::{ReadResult, Reader};
 use windows::core::w;

@@ -62,6 +62,9 @@ pub struct App {
     /// Where a secondary taskbar's clock starts, asked of UI Automation now and then: (taskbar, its
     /// position, the clock's left edge, when).
     tray_cache: Option<(HWND, Rect, Option<i32>, std::time::Instant)>,
+    /// The last minute of readings, for the graph in the hover box.
+    history: std::collections::VecDeque<Option<[f64; 6]>>,
+    alarm: crate::alarm::Watch,
 }
 
 thread_local! {
@@ -75,8 +78,9 @@ pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 pub fn run(demo_imbalance: bool) {
     unsafe {
-        // UI Automation, used to find the clock on the taskbars of other displays, needs COM here.
+        // UI Automation (the clock on other displays' taskbars) and notifications need COM here.
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        crate::alarm::register();
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -84,6 +88,7 @@ pub fn run(demo_imbalance: bool) {
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: w!("WireViewTaskbar"),
+            style: CS_DBLCLKS,
             ..Default::default()
         };
         RegisterClassExW(&class);
@@ -124,6 +129,8 @@ pub fn run(demo_imbalance: bool) {
                 checking: false,
                 taskbar: HWND::default(),
                 tray_cache: None,
+                history: std::collections::VecDeque::with_capacity(HISTORY),
+                alarm: Default::default(),
                 tip: tooltip::Tip::new(instance.into()),
             })
         });
@@ -218,6 +225,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_app(|app| app.update_checked(check, manual));
             LRESULT(0)
         }
+        WM_LBUTTONDBLCLK => {
+            with_app(|app| app.hide_tip());
+            crate::wireview_app::open(hwnd);
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             with_app(|app| {
                 if !app.tracking_mouse {
@@ -280,13 +292,43 @@ impl App {
             other => other,
         };
         self.state.apply(result);
-        self.render();
-        if let Some(tip) = &mut self.tip {
-            if tip.visible() {
-                let lines = tooltip_lines(self.state.frame.as_ref(), self.state.imbalance, &self.separator);
-                tip.update(&lines, self.scale, self.settings.theme.dark(self.theme.dark));
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(self.state.frame.as_ref().map(|f| f.current_a));
+        let alarm = self.state.frame.is_some() && self.state.imbalance;
+        if self.alarm.update(alarm, std::time::Instant::now()) && self.settings.notify {
+            if let Some(f) = &self.state.frame {
+                let (title, text) = crate::alarm::message(f, &self.separator);
+                let _ = crate::alarm::show(&title, &text);
             }
         }
+        self.render();
+        let graph = self.graph();
+        let lines = self.hover_lines();
+        if let Some(tip) = &mut self.tip {
+            if tip.visible() {
+                tip.update(&lines, graph.as_ref(), self.scale, self.settings.theme.dark(self.theme.dark));
+            }
+        }
+    }
+
+    fn hover_lines(&self) -> Vec<String> {
+        let (frame, alarm) = (self.state.frame.as_ref(), self.state.imbalance);
+        if self.settings.style == Style::Dot {
+            dot_tooltip_lines(frame, alarm, &self.separator)
+        } else {
+            tooltip_lines(frame, alarm, &self.separator)
+        }
+    }
+
+    /// The last minute as a graph, for the status dot, which shows no numbers of its own.
+    fn graph(&self) -> Option<crate::tooltip::Graph> {
+        (self.settings.style == Style::Dot && self.state.frame.is_some()).then(|| crate::tooltip::Graph {
+            history: self.history.iter().copied().collect(),
+            color: bar_color(self.settings.color, false, true, self.theme),
+            imbalance: self.state.imbalance,
+        })
     }
 
     fn show_tip(&mut self) {
@@ -294,9 +336,10 @@ impl App {
         if self.menu_open || !self.shown {
             return;
         }
-        let lines = tooltip_lines(self.state.frame.as_ref(), self.state.imbalance, &self.separator);
+        let lines = self.hover_lines();
+        let graph = self.graph();
         if let Some(tip) = &mut self.tip {
-            tip.show(&lines, self.scale, bounds, self.settings.theme.dark(self.theme.dark));
+            tip.show(&lines, graph.as_ref(), self.scale, bounds, self.settings.theme.dark(self.theme.dark));
         }
     }
 
@@ -314,7 +357,7 @@ impl App {
             return;
         }
         if let Some(tip) = &mut self.tip {
-            tip.show(&[text.to_string()], self.scale, bounds, self.settings.theme.dark(self.theme.dark));
+            tip.show(&[text.to_string()], None, self.scale, bounds, self.settings.theme.dark(self.theme.dark));
         }
         unsafe {
             SetTimer(self.hwnd, TIMER_MESSAGE, 5000, None);
