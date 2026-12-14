@@ -119,6 +119,11 @@ impl Canvas {
         Ok(())
     }
 
+    /// Moves what is drawn next by (x, y); (0, 0) puts it back.
+    pub fn translate(&self, x: f32, y: f32) {
+        unsafe { self.target.SetTransform(&Matrix3x2::translation(x, y)) };
+    }
+
     pub fn end(&mut self) -> Result<()> {
         unsafe { self.target.EndDraw(None, None) }
     }
@@ -136,6 +141,7 @@ impl Canvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stroke_round_rect(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, stroke: D2D1_COLOR_F, width: f32) {
         unsafe {
             if let Ok(brush) = self.target.CreateSolidColorBrush(&stroke, None) {
@@ -208,6 +214,52 @@ impl Canvas {
         }
     }
 
+    /// A paragraph wrapped to `width`, ready to measure (its height) and draw.
+    pub fn paragraph(&mut self, s: &str, family: &str, weight: i32, size: f32, width: f32) -> Option<IDWriteTextLayout> {
+        let format = self.format(family, weight, size, Align::Left).ok()?;
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let layout = self.write.CreateTextLayout(&wide, &format, width, 10000.0).ok()?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).ok()?;
+            Some(layout)
+        }
+    }
+
+    pub fn layout_height(layout: &IDWriteTextLayout) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut m) }.map_or(0.0, |_| m.height)
+    }
+
+    pub fn draw_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, fill: D2D1_COLOR_F) {
+        unsafe {
+            if let Ok(brush) = self.target.CreateSolidColorBrush(&fill, None) {
+                self.target.DrawTextLayout(D2D_POINT_2F { x, y }, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
+    }
+
+    /// The app icon (six blue bars on a dark rounded square) in a `size` x `size` box.
+    pub fn app_icon(&self, x0: f32, y0: f32, size: i32) {
+        use crate::model::BLUE;
+        let s = size as f32;
+        let u = s / 16.0;
+        self.fill_round_rect(x0, y0, s, s, (3.0 * u).max(2.0), color(Rgb(32, 32, 32), 1.0));
+        // Whole-pixel bars with equal gaps, like the widget; four wider ones where six would blur.
+        let heights: &[f32] = if size < 24 { &[0.5, 0.95, 0.65, 0.8] } else { &[0.45, 0.7, 0.55, 0.95, 0.6, 0.8] };
+        let n = heights.len() as f32;
+        let pitch = if size < 24 { (s * 3.0 / 16.0).round() } else { (2.0 * u).round() };
+        let width = (pitch * 0.66).round().max(2.0);
+        let left = ((s - ((n - 1.0) * pitch + width)) / 2.0).round();
+        let bottom = (s - 3.0 * u).round();
+        for (i, h) in heights.iter().enumerate() {
+            let len = (h * 10.0 * u).round().max(2.0);
+            let x = left + i as f32 * pitch;
+            let radius = if width < 4.0 { 0.0 } else { (width / 2.0).min(2.0 * u) };
+            self.fill_round_rect(x0 + x, y0 + bottom - len, width, len, radius, color(BLUE, 1.0));
+        }
+    }
+
     /// Width and height of one line of text.
     pub fn measure(&mut self, s: &str, family: &str, weight: i32, size: f32) -> (f32, f32) {
         let Ok(format) = self.format(family, weight, size, Align::Left) else { return (0.0, 0.0) };
@@ -260,6 +312,26 @@ impl Canvas {
         }
         unsafe { std::slice::from_raw_parts(self.bits, (self.size.0 * self.size.1 * 4) as usize) }
     }
+}
+
+/// The app icon at `size` x `size` pixels: straight (not premultiplied) blue, green, red, alpha.
+#[cfg(test)]
+pub fn icon_pixels(size: i32) -> Vec<u8> {
+    let mut c = Canvas::new().unwrap();
+    c.begin(size, size, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }).unwrap();
+    c.app_icon(0.0, 0.0, size);
+    c.end().unwrap();
+    let mut px = c.pixels().to_vec();
+    #[allow(clippy::manual_checked_ops)]
+    for p in px.chunks_mut(4) {
+        let a = p[3] as u32;
+        if a > 0 {
+            for ch in &mut p[..3] {
+                *ch = ((*ch as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    px
 }
 
 #[cfg(test)]

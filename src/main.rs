@@ -1,13 +1,17 @@
 #![windows_subsystem = "windows"]
 
 mod device;
+mod install;
 mod menu;
 mod model;
 mod popup;
 mod render;
 mod serial;
 mod settings;
+mod settings_window;
+mod setup;
 mod tooltip;
+mod update;
 mod widget;
 mod win;
 
@@ -22,6 +26,18 @@ fn main() {
     if args.iter().any(|a| a == "--probe") {
         probe();
         return;
+    }
+    if setup::is_setup() && (args.len() == 1 || args.iter().any(|a| a == "--update")) {
+        setup::run(args.iter().any(|a| a == "--update"));
+        return;
+    }
+    if args.iter().any(|a| a == "--uninstall") {
+        install::uninstall();
+        return;
+    }
+    // Started by setup after copying this exe into place: register, then run as usual.
+    if args.iter().any(|a| a == "--installed") {
+        install::register(args.iter().any(|a| a == "--autostart"));
     }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

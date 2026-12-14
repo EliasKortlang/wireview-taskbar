@@ -5,7 +5,17 @@ use crate::device::Frame;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarColor {
     Blue,
+    /// White on a dark taskbar, black on a light one: the clock's color.
     White,
+    /// The accent color chosen in Windows' settings.
+    Accent,
+}
+
+/// The taskbar's look: light or dark mode, and the accent color in the shade Windows uses on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Theme {
+    pub dark: bool,
+    pub accent: Rgb,
 }
 
 /// The four looks. BarsHighest is the default.
@@ -19,6 +29,8 @@ pub enum Style {
     Meters,
     /// Six bars plus the highest wire's current and the total power.
     BarsHighestPower,
+    /// Only a small dot in the status color: the least on the taskbar. Hover for the values.
+    Dot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,23 +41,43 @@ pub enum TextWeight {
 }
 
 impl BarColor {
-    pub const ALL: [BarColor; 2] = [BarColor::Blue, BarColor::White];
+    pub const ALL: [BarColor; 3] = [BarColor::Blue, BarColor::White, BarColor::Accent];
     pub fn name(self) -> &'static str {
         match self {
             BarColor::Blue => "Blue",
             BarColor::White => "White",
+            BarColor::Accent => "Accent",
+        }
+    }
+    /// What the menu calls it.
+    pub fn label(self, theme: Theme) -> &'static str {
+        match self {
+            BarColor::Blue => "Blue",
+            BarColor::White if theme.dark => "White",
+            BarColor::White => "Black",
+            BarColor::Accent => "Accent color",
+        }
+    }
+    /// The color itself (without alarm or missing reading).
+    pub fn rgb(self, theme: Theme) -> Rgb {
+        match self {
+            BarColor::Blue => BLUE,
+            BarColor::White if theme.dark => WHITE,
+            BarColor::White => INK,
+            BarColor::Accent => theme.accent,
         }
     }
 }
 
 impl Style {
-    pub const ALL: [Style; 4] = [Style::BarsHighest, Style::Numbers, Style::Meters, Style::BarsHighestPower];
+    pub const ALL: [Style; 5] = [Style::BarsHighest, Style::Numbers, Style::Meters, Style::BarsHighestPower, Style::Dot];
     pub fn name(self) -> &'static str {
         match self {
             Style::BarsHighest => "BarsHighest",
             Style::Numbers => "Numbers",
             Style::Meters => "Meters",
             Style::BarsHighestPower => "BarsHighestPower",
+            Style::Dot => "Dot",
         }
     }
     pub fn menu_name(self) -> &'static str {
@@ -54,6 +86,7 @@ impl Style {
             Style::Numbers => "Numbers only",
             Style::Meters => "Stacked meters",
             Style::BarsHighestPower => "Bars + highest wire + power",
+            Style::Dot => "Status dot only",
         }
     }
     /// Size in logical pixels (96 DPI).
@@ -61,6 +94,7 @@ impl Style {
         match self {
             Style::Numbers => (76, HEIGHT),
             Style::Meters => (96, HEIGHT),
+            Style::Dot => (16, HEIGHT),
             _ => (100, HEIGHT),
         }
     }
@@ -97,28 +131,30 @@ pub const BLUE: Rgb = Rgb(14, 165, 224);
 pub const RED: Rgb = Rgb(232, 46, 46);
 pub const GREY: Rgb = Rgb(128, 128, 128);
 pub const WHITE: Rgb = Rgb(255, 255, 255);
+/// Text on a light taskbar, like the clock's.
+pub const INK: Rgb = Rgb(26, 26, 26);
 
 /// Bar color: red on the imbalance alarm, grey without a reading, otherwise the user's choice.
-pub fn bar_color(choice: BarColor, imbalance: bool, has_data: bool) -> Rgb {
+pub fn bar_color(choice: BarColor, imbalance: bool, has_data: bool, theme: Theme) -> Rgb {
     if !has_data {
         GREY
     } else if imbalance {
         RED
-    } else if choice == BarColor::White {
-        WHITE
     } else {
-        BLUE
+        choice.rgb(theme)
     }
 }
 
-/// Text color: white like the device's screen, red on the alarm, grey without a reading.
-pub fn text_color(imbalance: bool, has_data: bool) -> Rgb {
+/// Text color: the clock's (white on dark, black on light), red on the alarm, grey without a reading.
+pub fn text_color(imbalance: bool, has_data: bool, theme: Theme) -> Rgb {
     if !has_data {
         GREY
     } else if imbalance {
         RED
-    } else {
+    } else if theme.dark {
         WHITE
+    } else {
+        INK
     }
 }
 
@@ -178,8 +214,7 @@ pub fn tooltip_lines(frame: Option<&Frame>, imbalance: bool, sep: &str) -> Vec<S
     lines.push(format!("Total: {} W", number(f.total_w, 1, sep)));
     lines.push(format!("Temp in/out: {} / {} °C", number(f.temps_c[0], 1, sep), number(f.temps_c[1], 1, sep)));
     // Unplugged external probes read -100 °C; anything outside this range is not a real probe.
-    for i in 2..4 {
-        let t = f.temps_c[i];
+    for (i, &t) in f.temps_c.iter().enumerate().skip(2) {
         if t > -50.0 && t < 150.0 {
             lines.push(format!("Ext {}: {} °C", i - 1, number(t, 1, sep)));
         }
@@ -261,7 +296,7 @@ pub fn hide_for_fullscreen(notification_state: Option<i32>, on_taskbar_monitor: 
     if !on_taskbar_monitor || !covers_monitor {
         return false;
     }
-    notification_state.map_or(true, |q| matches!(q, 2 | 3 | 4))
+    notification_state.is_none_or(|q| (2..=4).contains(&q))
 }
 
 #[cfg(test)]
@@ -295,13 +330,27 @@ mod tests {
 
     #[test]
     fn colors() {
-        assert_eq!(bar_color(BarColor::Blue, false, true), BLUE);
-        assert_eq!(bar_color(BarColor::White, false, true), WHITE);
-        assert_eq!(bar_color(BarColor::White, true, true), RED);
-        assert_eq!(bar_color(BarColor::Blue, true, false), GREY);
-        assert_eq!(text_color(false, true), WHITE);
-        assert_eq!(text_color(true, true), RED);
-        assert_eq!(text_color(true, false), GREY);
+        let dark = Theme { dark: true, accent: Rgb(76, 194, 255) };
+        assert_eq!(bar_color(BarColor::Blue, false, true, dark), BLUE);
+        assert_eq!(bar_color(BarColor::White, false, true, dark), WHITE);
+        assert_eq!(bar_color(BarColor::Accent, false, true, dark), Rgb(76, 194, 255));
+        assert_eq!(bar_color(BarColor::White, true, true, dark), RED);
+        assert_eq!(bar_color(BarColor::Accent, true, true, dark), RED);
+        assert_eq!(bar_color(BarColor::Blue, true, false, dark), GREY);
+        assert_eq!(text_color(false, true, dark), WHITE);
+        assert_eq!(text_color(true, true, dark), RED);
+        assert_eq!(text_color(true, false, dark), GREY);
+    }
+
+    #[test]
+    fn light_taskbar_gets_dark_text_like_the_clock() {
+        let light = Theme { dark: false, accent: Rgb(0, 95, 184) };
+        assert_eq!(text_color(false, true, light), INK);
+        assert_eq!(bar_color(BarColor::White, false, true, light), INK); // white would vanish
+        assert_eq!(bar_color(BarColor::Accent, false, true, light), Rgb(0, 95, 184));
+        assert_eq!(BarColor::White.label(light), "Black");
+        assert_eq!(BarColor::White.label(Theme { dark: true, ..light }), "White");
+        assert_eq!(BarColor::Accent.label(light), "Accent color");
     }
 
     #[test]
@@ -310,6 +359,7 @@ mod tests {
         assert_eq!(Style::Meters.logical_size(), (96, 40));
         assert_eq!(Style::BarsHighest.logical_size(), (100, 40));
         assert_eq!(Style::BarsHighestPower.menu_name(), "Bars + highest wire + power");
+        assert_eq!(Style::Dot.logical_size(), (16, 40)); // the least taskbar space of all
         assert_eq!(TextWeight::MENU_ORDER[0], TextWeight::Semibold);
     }
 
@@ -364,5 +414,49 @@ mod tests {
         let alarm = tooltip_lines(Some(&f), true, ",");
         assert_eq!(alarm[0], "CURRENT IMBALANCE (WireView alarm)");
         assert_eq!(tooltip_lines(None, false, ","), vec!["WireView Pro II: not found or port busy"]);
+    }
+
+    /// Writes res/icon.ico: `cargo test write_icon -- --ignored`.
+    #[test]
+    #[ignore]
+    fn write_icon() {
+        let sizes = [16, 20, 24, 32, 40, 48, 64, 96];
+        let images: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|&n| {
+                let px = crate::render::icon_pixels(n);
+                // A 32-bit DIB: header (height counted twice for the mask), pixels bottom-up, empty AND mask.
+                let mut d = Vec::new();
+                for v in [40u32, n as u32, 2 * n as u32] {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+                d.extend_from_slice(&1u16.to_le_bytes());
+                d.extend_from_slice(&32u16.to_le_bytes());
+                d.extend_from_slice(&[0; 24]);
+                for y in (0..n).rev() {
+                    d.extend_from_slice(&px[(y * n * 4) as usize..((y + 1) * n * 4) as usize]);
+                }
+                let mask_row = ((n + 31) / 32 * 4) as usize;
+                d.extend(std::iter::repeat_n(0u8, mask_row * n as usize));
+                d
+            })
+            .collect();
+        let mut f = Vec::new();
+        f.extend_from_slice(&[0, 0, 1, 0]);
+        f.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+        let mut offset = 6 + 16 * sizes.len() as u32;
+        for (n, img) in sizes.iter().zip(&images) {
+            let b = if *n >= 256 { 0 } else { *n as u8 };
+            f.extend_from_slice(&[b, b, 0, 0]);
+            f.extend_from_slice(&1u16.to_le_bytes());
+            f.extend_from_slice(&32u16.to_le_bytes());
+            f.extend_from_slice(&(img.len() as u32).to_le_bytes());
+            f.extend_from_slice(&offset.to_le_bytes());
+            offset += img.len() as u32;
+        }
+        for img in &images {
+            f.extend_from_slice(img);
+        }
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/res/icon.ico"), f).unwrap();
     }
 }

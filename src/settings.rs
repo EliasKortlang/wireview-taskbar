@@ -11,11 +11,13 @@ pub struct Settings {
     pub color: BarColor,
     pub style: Style,
     pub weight: TextWeight,
+    /// Install new releases from GitHub by itself.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold }
+        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true }
     }
 }
 
@@ -38,15 +40,20 @@ impl Settings {
                 s.weight = w;
             }
         }
+        if let Some(i) = json.find("\"AutoUpdate\"") {
+            let after = json[i + 12..].trim_start().strip_prefix(':').unwrap_or("").trim_start();
+            s.auto_update = !after.starts_with("false");
+        }
         s
     }
 
-    pub fn to_json(&self) -> String {
+    pub fn to_json(self) -> String {
         format!(
-            "{{\n  \"Color\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\"\n}}\n",
+            "{{\n  \"Color\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {}\n}}\n",
             self.color.name(),
             self.style.name(),
-            self.weight.name()
+            self.weight.name(),
+            self.auto_update
         )
     }
 
@@ -118,25 +125,29 @@ mod tests {
 
     #[test]
     fn defaults() {
-        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold });
+        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true });
     }
 
     #[test]
     fn round_trips() {
-        let s = Settings { color: BarColor::White, style: Style::Meters, weight: TextWeight::Bold };
+        let s = Settings { color: BarColor::White, style: Style::Meters, weight: TextWeight::Bold, auto_update: false };
         assert_eq!(Settings::parse(&s.to_json()), s);
+        assert!(!Settings::parse(r#"{"AutoUpdate": false}"#).auto_update);
+        assert!(Settings::parse(r#"{"Color":"Blue"}"#).auto_update); // on unless turned off
+        let dot = Settings { style: Style::Dot, color: BarColor::Accent, ..Settings::default() };
+        assert_eq!(Settings::parse(&dot.to_json()), dot);
     }
 
     #[test]
     fn reads_the_old_apps_file() {
         let s = Settings::parse("{\n  \"Color\": \"White\",\n  \"Style\": \"BarsHighestPower\"\n}");
-        assert_eq!(s, Settings { color: BarColor::White, style: Style::BarsHighestPower, weight: TextWeight::Semibold });
+        assert_eq!(s, Settings { color: BarColor::White, style: Style::BarsHighestPower, weight: TextWeight::Semibold, auto_update: true });
     }
 
     #[test]
     fn bad_values_reset_only_that_setting() {
         let s = Settings::parse(r#"{"Color":"Purple","Style":"Numbers","TextWeight":99}"#);
-        assert_eq!(s, Settings { color: BarColor::Blue, style: Style::Numbers, weight: TextWeight::Semibold });
+        assert_eq!(s, Settings { color: BarColor::Blue, style: Style::Numbers, weight: TextWeight::Semibold, auto_update: true });
         assert_eq!(Settings::parse("{not json"), Settings::default());
         assert_eq!(Settings::parse(""), Settings::default());
     }

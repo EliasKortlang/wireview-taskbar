@@ -15,10 +15,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_READING: u32 = WM_APP + 1;
+const WM_UPDATE_CHECKED: u32 = WM_APP + 2;
 const WM_MOUSEHOVER: u32 = 0x02A1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_LAYOUT: usize = 1;
 const TIMER_FOLLOW_UP: usize = 2;
+const TIMER_MESSAGE: usize = 3;
+const TIMER_AUTO_UPDATE: usize = 4;
+/// First automatic update check a minute after start, then twice a day.
+const AUTO_UPDATE_FIRST_MS: u32 = 60_000;
+const AUTO_UPDATE_EVERY_MS: u32 = 12 * 60 * 60 * 1000;
 
 // Layout in logical pixels.
 const BAR_PITCH: f32 = 9.0;
@@ -32,6 +38,7 @@ const METER_WIDTH: f32 = 50.0;
 const METER_HEIGHT: f32 = 4.0;
 const METER_PITCH: f32 = 6.0;
 const NUMBER_COLUMN: f32 = 25.0;
+const DOT_DIAMETER: f32 = 8.0;
 
 pub struct App {
     pub hwnd: HWND,
@@ -45,7 +52,11 @@ pub struct App {
     pub menu_open: bool,
     tracking_mouse: bool,
     pub separator: String,
+    pub theme: Theme,
     pub tip: Option<tooltip::Tip>,
+    /// The last update check's outcome, for the settings window.
+    pub update_status: String,
+    pub checking: bool,
 }
 
 thread_local! {
@@ -101,11 +112,15 @@ pub fn run(demo_imbalance: bool) {
                 menu_open: false,
                 tracking_mouse: false,
                 separator: win::decimal_separator(),
+                theme: win::theme(),
+                update_status: String::new(),
+                checking: false,
                 tip: tooltip::Tip::new(instance.into()),
             })
         });
 
         SetTimer(hwnd, TIMER_LAYOUT, 250, None);
+        SetTimer(hwnd, TIMER_AUTO_UPDATE, AUTO_UPDATE_FIRST_MS, None);
         // Clicking the taskbar brings it in front of the widget: react to that at once, and to any
         // change in window order, instead of waiting for the next check. Waiting shows as a blink.
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
@@ -165,10 +180,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_FOLLOW_UP {
-                let _ = KillTimer(hwnd, TIMER_FOLLOW_UP);
+            match wparam.0 {
+                TIMER_FOLLOW_UP => {
+                    let _ = KillTimer(hwnd, TIMER_FOLLOW_UP);
+                }
+                TIMER_MESSAGE => {
+                    let _ = KillTimer(hwnd, TIMER_MESSAGE);
+                    with_app(|app| app.hide_tip());
+                    return LRESULT(0);
+                }
+                TIMER_AUTO_UPDATE => {
+                    SetTimer(hwnd, TIMER_AUTO_UPDATE, AUTO_UPDATE_EVERY_MS, None);
+                    with_app(|app| {
+                        // Only the installed copy updates itself; a copy run from elsewhere is left alone.
+                        if app.settings.auto_update && crate::install::is_installed_copy() {
+                            app.check_for_updates(false);
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                _ => {}
             }
             with_app(|app| app.update_placement());
+            LRESULT(0)
+        }
+        WM_UPDATE_CHECKED => {
+            let (check, manual) = *Box::from_raw(lparam.0 as *mut (crate::update::Check, bool));
+            with_app(|app| app.update_checked(check, manual));
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -197,6 +235,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             });
             LRESULT(0)
+        }
+        // Light/dark mode, accent color or number format changed: follow at once.
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            with_app(|app| {
+                let (theme, separator) = (win::theme(), win::decimal_separator());
+                if theme != app.theme || separator != app.separator {
+                    app.theme = theme;
+                    app.separator = separator;
+                    app.hide_tip();
+                    app.render();
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_RBUTTONUP => {
             menu::show(hwnd);
@@ -238,6 +289,74 @@ impl App {
         if let Some(tip) = &mut self.tip {
             tip.show(&lines, self.scale, bounds, self.hwnd);
         }
+    }
+
+    /// A short message in the hover box above the widget, gone after a few seconds.
+    pub fn show_message(&mut self, text: &str) {
+        let Some(bounds) = self.bounds else { return };
+        if !self.shown {
+            return;
+        }
+        if let Some(tip) = &mut self.tip {
+            tip.show(&[text.to_string()], self.scale, bounds, self.hwnd);
+        }
+        unsafe {
+            SetTimer(self.hwnd, TIMER_MESSAGE, 5000, None);
+        }
+    }
+
+    /// Asks GitHub for a newer version on another thread; the answer comes back as WM_UPDATE_CHECKED.
+    /// `manual`: the user asked, so say what came of it.
+    pub fn check_for_updates(&mut self, manual: bool) {
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        if manual {
+            self.show_message("Checking for updates…");
+        }
+        let target = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = Box::into_raw(Box::new((crate::update::check(), manual)));
+            if unsafe { PostMessageW(HWND(target as *mut _), WM_UPDATE_CHECKED, WPARAM(0), LPARAM(result as isize)) }.is_err() {
+                drop(unsafe { Box::from_raw(result) });
+            }
+        });
+        crate::settings_window::refresh();
+    }
+
+    fn update_checked(&mut self, check: crate::update::Check, manual: bool) {
+        use crate::update::Check;
+        self.checking = false;
+        match check {
+            Check::UpToDate => {
+                self.update_status = "You're up to date".into();
+                if manual {
+                    self.show_message("WireView Taskbar is up to date");
+                }
+            }
+            Check::Failed(why) => {
+                self.update_status = format!("Couldn't check for updates: {why}");
+                if manual {
+                    self.show_message(&format!("Couldn't check for updates: {why}"));
+                }
+            }
+            Check::Newer(release) => {
+                self.update_status = format!("Updating to {}…", release.tag);
+                self.show_message(&format!("Updating WireView Taskbar to {}…", release.tag));
+                // Downloading takes a moment: off this thread. The new setup closes this widget when it runs.
+                let target = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    if let Err(why) = crate::update::install(&release) {
+                        let result = Box::into_raw(Box::new((Check::Failed(why), true)));
+                        if unsafe { PostMessageW(HWND(target as *mut _), WM_UPDATE_CHECKED, WPARAM(0), LPARAM(result as isize)) }.is_err() {
+                            drop(unsafe { Box::from_raw(result) });
+                        }
+                    }
+                });
+            }
+        }
+        crate::settings_window::refresh();
     }
 
     pub fn hide_tip(&mut self) {
@@ -327,25 +446,36 @@ impl App {
     }
 
     /// Draws the current look. Nothing is drawn until the widget has a place, so it never flashes at (0,0).
-    fn render(&mut self) {
+    pub fn render(&mut self) {
         let Some(bounds) = self.bounds else { return };
         let (w, h) = self.size();
-        let s = self.scale;
-        let frame = self.state.frame.clone();
-        let has_data = frame.is_some();
-        let imbalance = self.state.imbalance;
-        let bar = color(bar_color(self.settings.color, imbalance, has_data), 1.0);
-        let text = color(text_color(imbalance, has_data), 1.0);
-        let sep = self.separator.clone();
-        let highest = frame.as_ref().map(|f| f.current_a[highest_index(&f.current_a)]);
-        let weight = self.settings.weight.value();
-        let style = self.settings.style;
-        let currents = frame.as_ref().map_or([0.0; 6], |f| f.current_a);
-
         // Alpha 1/255 keeps the whole area hoverable and clickable while it looks fully transparent.
         if self.canvas.begin(w, h, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 / 255.0 }).is_err() {
             return;
         }
+        paint(&mut self.canvas, self.settings, &self.state, self.theme, &self.separator, self.scale);
+        if self.canvas.end().is_ok() {
+            self.canvas.present(self.hwnd, bounds.left, bounds.top);
+        }
+        crate::settings_window::refresh();
+    }
+
+}
+
+/// Draws a style with the given reading at scale `s`, its corner at the canvas origin. Also used for the
+/// previews in the settings window.
+pub fn paint(canvas: &mut Canvas, settings: Settings, state: &ReadingState, theme: Theme, sep: &str, s: f32) {
+        let frame = state.frame.clone();
+        let has_data = frame.is_some();
+        let imbalance = state.imbalance;
+        let bar = color(bar_color(settings.color, imbalance, has_data, theme), 1.0);
+        let text = color(text_color(imbalance, has_data, theme), 1.0);
+        let sep = sep.to_string();
+        let highest = frame.as_ref().map(|f| f.current_a[highest_index(&f.current_a)]);
+        let weight = settings.weight.value();
+        let style = settings.style;
+        let currents = frame.as_ref().map_or([0.0; 6], |f| f.current_a);
+
         let side_width = (style.logical_size().0 as f32 - TEXT_LEFT) * s;
         let side = |canvas: &mut Canvas, label: &str, size: f32, top: f32, height: f32| {
             canvas.text(
@@ -369,7 +499,7 @@ impl App {
                 for i in 0..6 {
                     let c = if Some(i) == hi && !imbalance { bar } else { text };
                     let label = short_label(frame.as_ref().map(|f| f.current_a[i]), &sep);
-                    self.canvas.text(
+                    canvas.text(
                         &label,
                         TEXT_FONT,
                         weight,
@@ -383,15 +513,20 @@ impl App {
                     );
                 }
             }
+            Style::Dot => {
+                let r = px(DOT_DIAMETER, s) as f32 / 2.0;
+                let clear = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: 0.0, ..bar };
+                canvas.fill_circle(px(style.logical_size().0 as f32, s) as f32 / 2.0, px(HEIGHT as f32, s) as f32 / 2.0, r, bar, clear, 0.0);
+            }
             Style::Meters => {
                 let (width, height, pitch, left) = (px(METER_WIDTH, s), px(METER_HEIGHT, s), px(METER_PITCH, s), px(METER_LEFT, s));
                 let top = (px(HEIGHT as f32, s) - (pitch * 5 + height)) / 2;
                 for (i, a) in currents.iter().enumerate() {
                     let len = bar_length(*a, width, height);
                     let y = top + i as i32 * pitch;
-                    self.canvas.fill_round_rect(left as f32, y as f32, len as f32, height as f32, height as f32 / 2.0, bar);
+                    canvas.fill_round_rect(left as f32, y as f32, len as f32, height as f32, height as f32 / 2.0, bar);
                 }
-                side(&mut self.canvas, &amps_label(highest, &sep), 13.0, 0.0, 40.0);
+                side(canvas, &amps_label(highest, &sep), 13.0, 0.0, 40.0);
             }
             Style::BarsHighest | Style::BarsHighestPower => {
                 let (max, width) = (px(BAR_MAX, s), px(BAR_WIDTH, s));
@@ -399,20 +534,15 @@ impl App {
                 for (i, x) in steps(2.0, BAR_PITCH, 6, s).into_iter().enumerate() {
                     let len = bar_length(currents[i], max, px(BAR_MIN, s));
                     let radius = len.min(width) as f32 / 2.0;
-                    self.canvas.fill_round_rect(x as f32, (bottom - len) as f32, width as f32, len as f32, radius, bar);
+                    canvas.fill_round_rect(x as f32, (bottom - len) as f32, width as f32, len as f32, radius, bar);
                 }
                 if style == Style::BarsHighestPower {
                     // The clock's size: two lines like its time and date.
-                    side(&mut self.canvas, &amps_label(highest, &sep), 12.0, 4.0, 18.0);
-                    side(&mut self.canvas, &watts_label(frame.as_ref().map(|f| f.total_w), &sep), 12.0, 20.0, 18.0);
+                    side(canvas, &amps_label(highest, &sep), 12.0, 4.0, 18.0);
+                    side(canvas, &watts_label(frame.as_ref().map(|f| f.total_w), &sep), 12.0, 20.0, 18.0);
                 } else {
-                    side(&mut self.canvas, &amps_label(highest, &sep), 13.0, 0.0, 40.0);
+                    side(canvas, &amps_label(highest, &sep), 13.0, 0.0, 40.0);
                 }
             }
         }
-        if self.canvas.end().is_ok() {
-            self.canvas.present(self.hwnd, bounds.left, bounds.top);
-        }
-    }
 }
-

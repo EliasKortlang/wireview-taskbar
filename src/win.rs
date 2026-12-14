@@ -82,6 +82,40 @@ pub fn system_dark() -> bool {
     ok.is_ok() && value == 0
 }
 
+/// Light or dark mode and the accent color, in the shades Windows itself uses for them: a lighter
+/// accent on a dark taskbar, a darker one on a light taskbar.
+pub fn theme() -> crate::model::Theme {
+    use crate::model::{Rgb, Theme};
+    let dark = system_dark();
+    let mut palette = [0u8; 32];
+    let mut size = palette.len() as u32;
+    let path = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
+    let name = wide("AccentPalette");
+    let ok = unsafe {
+        windows::Win32::System::Registry::RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(path.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            windows::Win32::System::Registry::RRF_RT_REG_BINARY,
+            None,
+            Some(palette.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+    }
+    .is_ok()
+        && size == 32;
+    // The palette is eight colors, lightest first; Windows uses the 2nd on dark and the 5th on light.
+    let i = if dark { 1 } else { 4 } * 4;
+    let accent = if ok {
+        Rgb(palette[i], palette[i + 1], palette[i + 2])
+    } else if dark {
+        Rgb(76, 194, 255)
+    } else {
+        Rgb(0, 95, 184)
+    };
+    Theme { dark, accent }
+}
+
 /// The user's decimal separator ("," in Dutch).
 pub fn decimal_separator() -> String {
     let mut buf = [0u16; 8];

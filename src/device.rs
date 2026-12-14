@@ -37,8 +37,8 @@ impl Frame {
             temps_c: [0.0; 4],
             fault: u16_at(96),
         };
-        for i in 0..4 {
-            frame.temps_c[i] = i16_at(i * 2) as f64 / 10.0;
+        for (i, t) in frame.temps_c.iter_mut().enumerate() {
+            *t = i16_at(i * 2) as f64 / 10.0;
         }
         for i in 0..6 {
             let pin = 12 + 12 * i;
@@ -64,32 +64,31 @@ pub enum ReadResult {
 }
 
 /// What the widget shows, built from successive reads. The alarm counts only when two frames in a row
-/// have it, so one bad frame can never turn the widget red. A corrupt frame changes nothing; one or two
-/// missed reads keep the last reading; three in a row mean "no reading".
-#[derive(Default)]
+/// have it, so one bad frame can never turn the widget red. One or two failed reads (missed or damaged)
+/// keep the last reading; three in a row mean "no reading", so old values never pass for live ones.
+#[derive(Default, Clone)]
 pub struct ReadingState {
     pub frame: Option<Frame>,
     pub imbalance: bool,
     previous_alarm: bool,
-    unavailable: u32,
+    failed: u32,
 }
 
-pub const UNAVAILABLE_LIMIT: u32 = 3;
+pub const FAILED_LIMIT: u32 = 3;
 
 impl ReadingState {
     pub fn apply(&mut self, result: ReadResult) {
         match result {
             ReadResult::Ok(frame) => {
-                self.unavailable = 0;
+                self.failed = 0;
                 let alarm = frame.fault & IMBALANCE_BIT != 0;
                 self.imbalance = alarm && self.previous_alarm;
                 self.previous_alarm = alarm;
                 self.frame = Some(frame);
             }
-            ReadResult::Corrupt => {}
-            ReadResult::Unavailable => {
-                self.unavailable += 1;
-                if self.unavailable >= UNAVAILABLE_LIMIT {
+            ReadResult::Corrupt | ReadResult::Unavailable => {
+                self.failed += 1;
+                if self.failed >= FAILED_LIMIT {
                     self.frame = None;
                     self.imbalance = false;
                     self.previous_alarm = false;
@@ -128,8 +127,12 @@ pub trait Opener {
 pub struct Reader<O: Opener> {
     opener: O,
     known_port: Option<String>,
+    /// Ports that answered as something else (or not at all), and when.
+    not_wireview: Vec<(String, std::time::Instant)>,
     settle: Duration,
     busy_retry: Duration,
+    /// How long a port that isn't a WireView is left alone before it's asked again.
+    pub recheck: Duration,
 }
 
 /// Tries per read when another program (the official app, FanControl) holds the port for a moment.
@@ -142,14 +145,19 @@ impl<O: Opener> Reader<O> {
     }
 
     pub fn with_delays(opener: O, settle: Duration, busy_retry: Duration) -> Self {
-        Reader { opener, known_port: None, settle, busy_retry }
+        Reader { opener, known_port: None, not_wireview: Vec::new(), settle, busy_retry, recheck: Duration::from_secs(60) }
     }
 
     pub fn read_once(&mut self) -> ReadResult {
         if let Some(port) = self.known_port.clone() {
             return self.read_while_busy(&port, false);
         }
+        let recheck = self.recheck;
+        self.not_wireview.retain(|(_, when)| when.elapsed() < recheck);
         for port in self.opener.candidates() {
+            if self.not_wireview.iter().any(|(p, _)| *p == port) {
+                continue;
+            }
             let result = self.read_while_busy(&port, true);
             if self.known_port.is_some() {
                 return result;
@@ -183,8 +191,13 @@ impl<O: Opener> Reader<O> {
         port.discard_input();
         if verify {
             port.write(0x01)?;
-            let vendor = port.read_exact(3, READ_TIMEOUT)?;
-            if vendor[0] != 0xEF || !(vendor[1] == 5 || vendor[1] == 6) {
+            let is_wireview = match port.read_exact(3, READ_TIMEOUT) {
+                Ok(v) => v[0] == 0xEF && (v[1] == 5 || v[1] == 6),
+                Err(PortError::Timeout) => false,
+                Err(e) => return Err(e),
+            };
+            if !is_wireview {
+                self.not_wireview.push((port_name.to_string(), std::time::Instant::now()));
                 return Ok(ReadResult::Unavailable);
             }
             self.known_port = Some(port_name.to_string());
@@ -304,6 +317,18 @@ pub mod tests {
         assert!(!s.imbalance);
     }
 
+    #[test]
+    fn damaged_readings_in_a_row_clear_the_reading() {
+        // Old values must never stay on screen as if they were live.
+        let mut s = ReadingState::default();
+        s.apply(ok(0));
+        s.apply(ReadResult::Corrupt);
+        s.apply(ReadResult::Unavailable);
+        assert!(s.frame.is_some());
+        s.apply(ReadResult::Corrupt);
+        assert!(s.frame.is_none());
+    }
+
     // ---- reader with a fake port ----
 
     #[derive(Default)]
@@ -328,10 +353,13 @@ pub mod tests {
         }
     }
 
+    /// What one open() does: fail, or open a port that gives these replies.
+    type Open = Result<Vec<Result<Vec<u8>, PortError>>, PortError>;
+
     /// Each open() takes the next scripted outcome: an error, or the replies the port will give.
     struct FakeOpener {
         ports: Vec<String>,
-        opens: VecDeque<Result<Vec<Result<Vec<u8>, PortError>>, PortError>>,
+        opens: VecDeque<Open>,
         log: Rc<RefCell<Log>>,
     }
 
@@ -348,7 +376,7 @@ pub mod tests {
 
     fn reader(
         ports: &[&str],
-        opens: Vec<Result<Vec<Result<Vec<u8>, PortError>>, PortError>>,
+        opens: Vec<Open>,
     ) -> (Reader<FakeOpener>, Rc<RefCell<Log>>) {
         let log = Rc::new(RefCell::new(Log::default()));
         let opener = FakeOpener {
@@ -394,6 +422,32 @@ pub mod tests {
         assert!(matches!(r.read_once(), ReadResult::Ok(_)));
         assert_eq!(log.borrow().opened, vec!["COM3", "COM6"]);
         assert_eq!(log.borrow().written, vec![0x01, 0x01, 0x04]);
+    }
+
+    #[test]
+    fn other_device_is_asked_only_once() {
+        // Printers and flight controllers share the WireView's USB chip; don't open their port every second.
+        let (mut r, log) = reader(&["COM3"], vec![Ok(vec![Ok(vec![0x12, 0x34, 0x56])]), Ok(vec![Ok(vec![0x12, 0x34, 0x56])])]);
+        assert_eq!(r.read_once(), ReadResult::Unavailable);
+        assert_eq!(r.read_once(), ReadResult::Unavailable);
+        assert_eq!(log.borrow().opened, vec!["COM3"]);
+    }
+
+    #[test]
+    fn silent_device_is_asked_only_once() {
+        let (mut r, log) = reader(&["COM3"], vec![Ok(vec![Err(PortError::Timeout)]), Ok(vec![Err(PortError::Timeout)])]);
+        r.read_once();
+        r.read_once();
+        assert_eq!(log.borrow().opened, vec!["COM3"]);
+    }
+
+    #[test]
+    fn other_device_is_asked_again_after_a_while() {
+        let (mut r, log) = reader(&["COM3"], vec![Ok(vec![Ok(vec![0x12, 0x34, 0x56])]), Ok(vec![Ok(vec![0x12, 0x34, 0x56])])]);
+        r.recheck = Duration::ZERO;
+        r.read_once();
+        r.read_once();
+        assert_eq!(log.borrow().opened, vec!["COM3", "COM3"]);
     }
 
     #[test]

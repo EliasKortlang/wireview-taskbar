@@ -2,10 +2,16 @@
 
 Shows the per-wire current of a Thermal Grizzly WireView Pro II on the Windows 11 taskbar.
 
-Plug in the WireView over USB and run `WireViewTaskbar.exe`. Right-click the widget to change the
-style, color and text weight, or to start it with Windows. Hover over it for all values.
+## Install
 
-Red means the WireView reports a current imbalance. Grey means it can't be read right now.
+Download `WireViewTaskbar-Setup.exe` from the latest release and run it. It installs for your user
+only (no administrator rights) and starts the widget just left of the clock.
+
+Hover over the widget for all values. Right-click it for the settings: style, color, text weight,
+starting with Windows and updates. Red means the WireView reports a current imbalance. Grey means it
+can't be read right now.
+
+The widget updates itself from this repository's releases. Remove it in Settings > Apps.
 
 ## Build
 
@@ -13,4 +19,12 @@ Red means the WireView reports a current imbalance. Grey means it can't be read 
 cargo build --release
 ```
 
-The program is `target\release\WireViewTaskbar.exe`, a single file with nothing to install.
+This gives `target\release\WireViewTaskbar.exe`. The same file is the setup: named
+`WireViewTaskbar-Setup.exe` it installs itself. The icon and manifest need `rc.exe` and `cvtres.exe`
+from the Windows SDK and Visual Studio Build Tools; without them it builds without both.
+
+## Release
+
+1. Raise `version` in `Cargo.toml` and build.
+2. Copy `target\release\WireViewTaskbar.exe` to `WireViewTaskbar-Setup.exe`.
+3. Publish a GitHub release tagged `v<version>` with that file attached.
