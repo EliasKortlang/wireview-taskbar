@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod alarm;
+mod color_picker;
 mod device;
 mod install;
 mod lang;

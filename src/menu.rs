@@ -57,7 +57,7 @@ pub fn show(hwnd: HWND) {
         app.menu_open = false;
         app.update_placement();
         if picked == Some(ID_CHECK_UPDATES) {
-            app.check_for_updates(true);
+            app.check_for_updates(crate::widget::Asked::FromMenu);
         }
     });
     if picked == Some(ID_SETTINGS) {

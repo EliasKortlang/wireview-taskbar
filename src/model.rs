@@ -524,6 +524,12 @@ impl Rect {
 /// Gap between the widget and the tray area, in pixels.
 pub const TRAY_GAP: i32 = 8;
 
+/// Where the hover box is centred: under the mouse while it's over the widget, otherwise at the
+/// widget's nearest edge, so the box never shows up away from the taskbar.
+pub fn hover_anchor_x(widget: Rect, cursor_x: i32) -> i32 {
+    cursor_x.clamp(widget.left, widget.right)
+}
+
 /// Where the widget goes: right edge just left of the tray, centred in the taskbar's height. None when
 /// the taskbar is vertical, mostly off-screen (auto-hidden), or there's no room.
 pub fn place(taskbar: Rect, tray: Rect, size: (i32, i32), monitor: Rect) -> Option<Rect> {
@@ -737,6 +743,14 @@ mod tests {
     const MONITOR: Rect = Rect { left: 0, top: 0, right: 2560, bottom: 1440 };
     const TASKBAR: Rect = Rect { left: 0, top: 1380, right: 2560, bottom: 1440 };
     const TRAY: Rect = Rect { left: 2100, top: 1380, right: 2560, bottom: 1440 };
+
+    #[test]
+    fn the_hover_box_stays_over_the_widget() {
+        let widget = Rect { left: 1000, top: 1400, right: 1100, bottom: 1440 };
+        assert_eq!(hover_anchor_x(widget, 1040), 1040); // follows the mouse over the widget
+        assert_eq!(hover_anchor_x(widget, 500), 1000); // a click elsewhere, such as in the settings window
+        assert_eq!(hover_anchor_x(widget, 2000), 1100);
+    }
 
     #[test]
     fn placed_left_of_the_tray_and_centred() {

@@ -28,7 +28,7 @@ pub struct Settings {
     pub custom: Rgb,
     /// The color of the imbalance alarm; None is red.
     pub warning: Option<Rgb>,
-    /// The last warning color picked under Custom, kept while red is chosen.
+    /// The last warning color picked under Custom, kept while red is chosen; red until one is picked.
     pub warning_custom: Rgb,
     /// The settings window's size in logical pixels; (0, 0) until it is resized.
     pub window: (u16, u16),
@@ -36,7 +36,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: Rgb(0xFF, 0x8C, 0x00), window: (0, 0) }
+        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0) }
     }
 }
 
@@ -274,13 +274,12 @@ mod tests {
 
     #[test]
     fn defaults() {
-        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: Rgb(0xFF, 0x8C, 0x00), window: (0, 0) });
+        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0) });
     }
 
     #[test]
     fn warning_color_is_red_or_a_saved_custom_one() {
         assert_eq!(Settings::default().warning_rgb(), crate::model::RED);
-        let orange = Rgb(0xFF, 0x8C, 0x00);
         let s = Settings { warning: Some(Rgb(0xDA, 0x3B, 0x01)), warning_custom: Rgb(0xDA, 0x3B, 0x01), ..Settings::default() };
         let json = s.to_json();
         assert!(json.contains("\"WarningColor\": \"Custom\""));
@@ -290,9 +289,9 @@ mod tests {
         // Back to red: the custom one is kept for next time.
         let red = Settings::parse(&Settings { warning: None, ..s }.to_json());
         assert_eq!((red.warning, red.warning_custom), (None, Rgb(0xDA, 0x3B, 0x01)));
-        // An old file without the keys: red, with orange ready as the custom one.
+        // An old file without the keys: red, and the custom one starts at red too.
         let old = Settings::parse("{ \"Color\": \"Blue\" }");
-        assert_eq!((old.warning, old.warning_custom), (None, orange));
+        assert_eq!((old.warning, old.warning_custom), (None, crate::model::RED));
     }
 
     #[test]

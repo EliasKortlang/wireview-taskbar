@@ -57,6 +57,8 @@ pub struct App {
     /// The last update check's outcome, for the settings window.
     pub update_status: String,
     pub checking: bool,
+    /// The hover box holds a message (such as "Up to date"), not the readings.
+    message_shown: bool,
     /// The taskbar the widget sits on.
     taskbar: HWND,
     /// Where a secondary taskbar's clock starts, asked of UI Automation now and then: (taskbar, its
@@ -74,6 +76,24 @@ thread_local! {
 /// Runs `f` on the app if it isn't already busy (callbacks can arrive while the menu is open).
 pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
+}
+
+/// Who asked for an update check: decides where the answer is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Asked {
+    /// The daily check: quiet unless there's an update.
+    No,
+    /// "Check for updates" in the widget's menu: the answer in the hover box.
+    FromMenu,
+    /// The settings window's button: the window shows the answer itself.
+    FromSettings,
+}
+
+impl Asked {
+    /// A failed update is always reported, in the settings window if that's where it was asked.
+    fn or_menu(self) -> Asked {
+        if self == Asked::FromSettings { self } else { Asked::FromMenu }
+    }
 }
 
 pub fn run(demo_imbalance: bool) {
@@ -129,6 +149,7 @@ pub fn run(demo_imbalance: bool) {
                 theme: win::theme(),
                 update_status: String::new(),
                 checking: false,
+                message_shown: false,
                 taskbar: HWND::default(),
                 tray_cache: None,
                 history: std::collections::VecDeque::with_capacity(HISTORY),
@@ -212,7 +233,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     with_app(|app| {
                         // Only the installed copy updates itself; a copy run from elsewhere is left alone.
                         if app.settings.auto_update && crate::install::is_installed_copy() {
-                            app.check_for_updates(false);
+                            app.check_for_updates(Asked::No);
                         }
                     });
                     return LRESULT(0);
@@ -223,8 +244,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_UPDATE_CHECKED => {
-            let (check, manual) = *Box::from_raw(lparam.0 as *mut (crate::update::Check, bool));
-            with_app(|app| app.update_checked(check, manual));
+            let (check, asked) = *Box::from_raw(lparam.0 as *mut (crate::update::Check, Asked));
+            with_app(|app| app.update_checked(check, asked));
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -310,7 +331,7 @@ impl App {
         let lines = self.hover_lines();
         if let Some(tip) = &mut self.tip {
             tip.warning = self.settings.warning_rgb();
-            if tip.visible() {
+            if tip.visible() && !self.message_shown {
                 tip.update(&lines, graph.as_ref(), self.scale, self.settings.theme.dark(self.theme.dark));
             }
         }
@@ -342,6 +363,7 @@ impl App {
         }
         let lines = self.hover_lines();
         let graph = self.graph();
+        self.message_shown = false;
         if let Some(tip) = &mut self.tip {
             tip.warning = self.settings.warning_rgb();
             tip.show(&lines, graph.as_ref(), self.scale, bounds, self.settings.theme.dark(self.theme.dark));
@@ -363,6 +385,7 @@ impl App {
         }
         if let Some(tip) = &mut self.tip {
             tip.show(&[text.to_string()], None, self.scale, bounds, self.settings.theme.dark(self.theme.dark));
+            self.message_shown = true;
         }
         unsafe {
             SetTimer(self.hwnd, TIMER_MESSAGE, 5000, None);
@@ -370,18 +393,17 @@ impl App {
     }
 
     /// Asks GitHub for a newer version on another thread; the answer comes back as WM_UPDATE_CHECKED.
-    /// `manual`: the user asked, so say what came of it.
-    pub fn check_for_updates(&mut self, manual: bool) {
+    pub fn check_for_updates(&mut self, asked: Asked) {
         if self.checking {
             return;
         }
         self.checking = true;
-        if manual {
+        if asked == Asked::FromMenu {
             self.show_message(crate::lang::t().checking);
         }
         let target = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let result = Box::into_raw(Box::new((crate::update::check(), manual)));
+            let result = Box::into_raw(Box::new((crate::update::check(), asked)));
             if unsafe { PostMessageW(HWND(target as *mut _), WM_UPDATE_CHECKED, WPARAM(0), LPARAM(result as isize)) }.is_err() {
                 drop(unsafe { Box::from_raw(result) });
             }
@@ -389,9 +411,11 @@ impl App {
         crate::settings_window::refresh();
     }
 
-    fn update_checked(&mut self, check: crate::update::Check, manual: bool) {
+    fn update_checked(&mut self, check: crate::update::Check, asked: Asked) {
         use crate::update::Check;
         self.checking = false;
+        // Asked from the widget's menu: the answer in the hover box. The settings window shows it itself.
+        let manual = asked == Asked::FromMenu;
         match check {
             Check::UpToDate => {
                 self.update_status = crate::lang::t().up_to_date.into();
@@ -407,12 +431,14 @@ impl App {
             }
             Check::Newer(release) => {
                 self.update_status = crate::lang::fill(crate::lang::t().updating_to, &[&release.tag]);
-                self.show_message(&crate::lang::fill(crate::lang::t().updating_message, &[&release.tag]));
+                if asked != Asked::FromSettings {
+                    self.show_message(&crate::lang::fill(crate::lang::t().updating_message, &[&release.tag]));
+                }
                 // Downloading takes a moment: off this thread. The new setup closes this widget when it runs.
                 let target = self.hwnd.0 as isize;
                 std::thread::spawn(move || {
                     if let Err(why) = crate::update::install(&release) {
-                        let result = Box::into_raw(Box::new((Check::Failed(why), true)));
+                        let result = Box::into_raw(Box::new((Check::Failed(why), asked.or_menu())));
                         if unsafe { PostMessageW(HWND(target as *mut _), WM_UPDATE_CHECKED, WPARAM(0), LPARAM(result as isize)) }.is_err() {
                             drop(unsafe { Box::from_raw(result) });
                         }
@@ -424,6 +450,7 @@ impl App {
     }
 
     pub fn hide_tip(&mut self) {
+        self.message_shown = false;
         if let Some(tip) = &mut self.tip {
             tip.hide_mut();
         }

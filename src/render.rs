@@ -143,6 +143,22 @@ impl Canvas {
         }
     }
 
+    /// A rounded rectangle filled with colors evenly spread left to right, or top to bottom.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_gradient(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, colors: &[D2D1_COLOR_F], across: bool) {
+        let last = colors.len().saturating_sub(1).max(1) as f32;
+        let stops: Vec<D2D1_GRADIENT_STOP> = colors.iter().enumerate().map(|(i, c)| D2D1_GRADIENT_STOP { position: i as f32 / last, color: *c }).collect();
+        let end = if across { D2D_POINT_2F { x: x + w, y } } else { D2D_POINT_2F { x, y: y + h } };
+        unsafe {
+            let Ok(collection) = self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x, y }, endPoint: end };
+            if let Ok(brush) = self.target.CreateLinearGradientBrush(&props, None, &collection) {
+                let rect = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, radiusX: radius, radiusY: radius };
+                self.target.FillRoundedRectangle(&rect, &brush);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn stroke_round_rect(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, stroke: D2D1_COLOR_F, width: f32) {
         unsafe {

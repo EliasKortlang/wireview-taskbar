@@ -1,6 +1,6 @@
 //! The hover box, drawn like Windows 11's: rounded, soft shadow, in the taskbar's light or dark mode.
 
-use crate::model::{graph_lines, graph_top, hover_bar_heights, number, px, Rect, Rgb, RED};
+use crate::model::{graph_lines, graph_top, hover_anchor_x, hover_bar_heights, number, px, Rect, Rgb, RED};
 use crate::render::{color, Align, Canvas, TEXT_FONT};
 use crate::win;
 use windows::core::w;
@@ -70,13 +70,13 @@ impl Tip {
         self.shown
     }
 
-    /// Shows the box above the widget, centred on the mouse.
+    /// Shows the box above the widget, centred on the mouse (or the widget's nearest edge).
     pub fn show(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, widget: Rect, dark: bool) {
         let mut cursor = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
         }
-        self.anchor = Some((widget, cursor.x));
+        self.anchor = Some((widget, hover_anchor_x(widget, cursor.x)));
         self.draw(lines, graph, scale, dark);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
