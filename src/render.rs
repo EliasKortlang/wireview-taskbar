@@ -247,6 +247,11 @@ impl Canvas {
         }
     }
 
+    /// The memory device context holding the finished frame.
+    pub fn dc(&self) -> HDC {
+        self.dc
+    }
+
     /// The finished frame's pixels: premultiplied blue, green, red, alpha; rows top to bottom.
     #[allow(dead_code)]
     pub fn pixels(&self) -> &[u8] {
