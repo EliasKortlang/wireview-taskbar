@@ -44,6 +44,12 @@ pub fn graph_lines(history: &[Option<[f64; 6]>], w: f32, h: f32, top_a: f64) -> 
         .collect()
 }
 
+/// The bars in the status dot's hover box: on the graph's scale (`top_a` fills `h`), never shorter than
+/// `min`, so a wire without current still shows.
+pub fn hover_bar_heights(currents: &[f64; 6], top_a: f64, h: f32, min: f32) -> [f32; 6] {
+    currents.map(|a| (h * (a / top_a).clamp(0.0, 1.0) as f32).max(min))
+}
+
 /// The graph's top: the first of 1, 2, 5, 10, 15, 20 ... A at or above the highest reading, so the lines
 /// fill the graph at idle as well as under load.
 pub fn graph_top(history: &[Option<[f64; 6]>]) -> f64 {
@@ -438,6 +444,12 @@ pub fn hide_for_fullscreen(notification_state: Option<i32>, on_taskbar_monitor: 
 mod tests {
     use super::*;
     use crate::device::tests::frame_bytes;
+
+    #[test]
+    fn hover_bars_share_the_graph_scale_and_never_vanish() {
+        let h = hover_bar_heights(&[0.5, 1.0, 2.0, 0.0, 3.0, 0.25], 2.0, 40.0, 2.0);
+        assert_eq!(h, [10.0, 20.0, 40.0, 2.0, 40.0, 5.0]); // above the scale: full height; 0 A: still a stub
+    }
 
     #[test]
     fn dot_hover_shows_only_the_graph_unless_something_is_wrong() {

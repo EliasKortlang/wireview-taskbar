@@ -328,6 +328,7 @@ impl App {
             history: self.history.iter().copied().collect(),
             color: bar_color(self.settings.color, false, true, self.theme),
             imbalance: self.state.imbalance,
+            sep: self.separator.clone(),
         })
     }
 

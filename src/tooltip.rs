@@ -1,6 +1,6 @@
 //! The hover box, drawn like Windows 11's: rounded, soft shadow, in the taskbar's light or dark mode.
 
-use crate::model::{graph_lines, graph_top, px, Rect, Rgb, RED};
+use crate::model::{graph_lines, graph_top, hover_bar_heights, number, px, Rect, Rgb, RED};
 use crate::render::{color, Align, Canvas, TEXT_FONT};
 use crate::win;
 use windows::core::w;
@@ -14,6 +14,8 @@ pub struct Graph {
     /// The widget's color, for the wire with the most current.
     pub color: Rgb,
     pub imbalance: bool,
+    /// The decimal separator, for the values under the bars.
+    pub sep: String,
 }
 
 unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -122,7 +124,10 @@ impl Tip {
         // The graph: a caption line, then the lines themselves.
         let (graph_w, graph_h) = (text_w.max(px(200.0, scale) as f32), px(48.0, scale) as f32);
         let gap = if lines.is_empty() { 0.0 } else { px(8.0, scale) as f32 };
-        let graph_block = if graph.is_some() { gap + line_h + graph_h } else { 0.0 };
+        // Above the graph: a bar per wire, its value underneath.
+        let bars_h = px(40.0, scale) as f32;
+        let bars_block = bars_h + px(4.0, scale) as f32 + line_h + px(10.0, scale) as f32;
+        let graph_block = if graph.is_some() { gap + bars_block + line_h + graph_h } else { 0.0 };
         let content_w = if graph.is_some() { graph_w } else { text_w };
         let box_w = (content_w + 2.0 * pad_x).ceil() as i32;
         let box_h = (line_h * lines.len() as f32 + graph_block + 2.0 * pad_y).ceil() as i32;
@@ -155,8 +160,23 @@ impl Tip {
         }
         if let Some(g) = graph {
             let gx = sx + pad_x;
-            let cap_y = sy + pad_y + lines.len() as f32 * line_h + gap;
             let top = graph_top(&g.history);
+            let bar_color = color(if g.imbalance { RED } else { g.color }, 1.0);
+            let bars_y = sy + pad_y + lines.len() as f32 * line_h + gap;
+            if let Some(now) = g.history.iter().rev().flatten().next() {
+                let slot = graph_w / 6.0;
+                let bar_w = px(12.0, scale) as f32;
+                let heights = hover_bar_heights(now, top, bars_h, px(2.0, scale) as f32);
+                for (i, h) in heights.iter().enumerate() {
+                    let x = (gx + slot * i as f32 + (slot - bar_w) / 2.0).round();
+                    let radius = px(3.0, scale) as f32;
+                    self.canvas.fill_round_rect(x, bars_y, bar_w, bars_h, radius, color(ink, 0.08));
+                    self.canvas.fill_round_rect(x, bars_y + bars_h - h, bar_w, *h, radius.min(h / 2.0), bar_color);
+                    let label = number(now[i], 1, &g.sep);
+                    self.canvas.text(&label, TEXT_FONT, 400, font, gx + slot * i as f32, bars_y + bars_h + px(4.0, scale) as f32, slot, line_h, Align::Center, color(ink, 0.8));
+                }
+            }
+            let cap_y = bars_y + bars_block;
             let faint = color(ink, 0.45);
             self.canvas.text("Last minute, per wire", TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Left, faint);
             self.canvas.text(&format!("{} A", top), TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Right, faint);
