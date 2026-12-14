@@ -3,6 +3,7 @@
 mod device;
 mod menu;
 mod model;
+mod popup;
 mod render;
 mod serial;
 mod settings;

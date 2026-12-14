@@ -70,6 +70,7 @@ pub fn run(demo_imbalance: bool) {
         };
         RegisterClassExW(&class);
         tooltip::register(instance.into());
+        crate::popup::register();
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             w!("WireViewTaskbar"),

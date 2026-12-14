@@ -255,18 +255,6 @@ impl Canvas {
         }
         unsafe { std::slice::from_raw_parts(self.bits, (self.size.0 * self.size.1 * 4) as usize) }
     }
-
-    /// Hands over the finished frame as a bitmap (for menu icons); the caller deletes it.
-    pub fn take_bitmap(&mut self) -> HBITMAP {
-        unsafe {
-            SelectObject(self.dc, self.old);
-        }
-        let b = self.bitmap;
-        self.bitmap = HBITMAP::default();
-        self.bits = std::ptr::null_mut();
-        self.size = (0, 0);
-        b
-    }
 }
 
 #[cfg(test)]
