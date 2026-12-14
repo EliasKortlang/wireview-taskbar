@@ -141,7 +141,7 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 
 /// Asks Windows to draw the menu's background, edge, corners and shadow the way it draws its own
 /// flyouts: acrylic, rounded, in the taskbar's light or dark mode.
-fn system_look(hwnd: HWND, dark: bool) {
+pub(crate) fn system_look(hwnd: HWND, dark: bool) {
     unsafe {
         let dark_mode: i32 = dark as i32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode as *const _ as *const _, 4);

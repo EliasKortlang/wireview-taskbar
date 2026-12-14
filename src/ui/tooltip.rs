@@ -42,28 +42,36 @@ pub struct Tip {
     anchor: Option<(Rect, i32)>,
     /// The alarm's color, red unless chosen otherwise.
     pub warning: Rgb,
+    /// On Windows' acrylic blur (a plain window with a backdrop) instead of a solid, self-shadowed box.
+    blurred: bool,
+    /// How much of the box's own color lies over the blur, in percent.
+    pub opacity: u8,
+    /// The light or dark look the blur was last given.
+    look: Option<bool>,
+}
+
+impl Drop for Tip {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
 }
 
 impl Tip {
-    pub fn new(instance: HINSTANCE) -> Option<Tip> {
+    /// `blurred`: on Windows' acrylic blur, which needs a different kind of window, so changing it
+    /// means a new Tip.
+    pub fn new(instance: HINSTANCE, blurred: bool) -> Option<Tip> {
         let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
-                w!("WireViewTaskbarTip"),
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                instance,
-                None,
-            )
-            .ok()?
+            // The blurred box uses the menus' window class: the same backdrop and painting.
+            let (ex, class) = if blurred {
+                (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT, w!("WireViewTaskbarMenu"))
+            } else {
+                (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT, w!("WireViewTaskbarTip"))
+            };
+            CreateWindowExW(ex, class, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, instance, None).ok()?
         };
-        Some(Tip { hwnd, canvas: Canvas::new().ok()?, shown: false, anchor: None, warning: RED })
+        Some(Tip { hwnd, canvas: Canvas::new().ok()?, shown: false, anchor: None, warning: RED, blurred, opacity: 70, look: None })
     }
 
     pub fn visible(&self) -> bool {
@@ -113,7 +121,9 @@ impl Tip {
         };
         let font = px(12.0, scale) as f32;
         let (pad_x, pad_y) = (px(9.0, scale) as f32, px(6.0, scale) as f32);
-        let shadow = px(6.0, scale);
+        // Windows draws the blurred box's shadow and edge itself.
+        let shadow = if self.blurred { 0 } else { px(6.0, scale) };
+        let fill = if self.blurred { self.opacity.min(100) as f32 / 100.0 } else { 1.0 };
         let radius = px(6.0, scale) as f32;
 
         let mut text_w: f32 = 0.0;
@@ -153,8 +163,13 @@ impl Tip {
             let alpha = 0.10 * (1.0 - g / (shadow as f32 + 1.0)).powi(2);
             self.canvas.fill_round_rect(sx - g, sy - g + scale, box_w as f32 + 2.0 * g, box_h as f32 + 2.0 * g, radius + g, color(Rgb(0, 0, 0), alpha));
         }
-        self.canvas.fill_round_rect(sx, sy, box_w as f32, box_h as f32, radius, color(background, 1.0));
-        self.canvas.stroke_round_rect(sx + 0.5, sy + 0.5, box_w as f32 - 1.0, box_h as f32 - 1.0, radius, color(border, 1.0), 1.0);
+        if self.blurred {
+            // Square: Windows rounds the window's corners.
+            self.canvas.fill_round_rect(0.0, 0.0, box_w as f32, box_h as f32, 0.0, color(background, fill));
+        } else {
+            self.canvas.fill_round_rect(sx, sy, box_w as f32, box_h as f32, radius, color(background, 1.0));
+            self.canvas.stroke_round_rect(sx + 0.5, sy + 0.5, box_w as f32 - 1.0, box_h as f32 - 1.0, radius, color(border, 1.0), 1.0);
+        }
         for (i, line) in lines.iter().enumerate() {
             let c = if i == 0 && line == crate::lang::t().hover_imbalance { self.warning } else { ink };
             let y = sy + pad_y + i as f32 * line_h;
@@ -206,8 +221,23 @@ impl Tip {
                 }
             }
         }
-        if self.canvas.end().is_ok() {
+        if self.canvas.end().is_err() {
+            return;
+        }
+        if !self.blurred {
             self.canvas.present(self.hwnd, box_x - shadow, box_y - shadow);
+            return;
+        }
+        unsafe {
+            if self.look != Some(dark) {
+                crate::ui::popup::system_look(self.hwnd, dark);
+                SendMessageW(self.hwnd, WM_NCACTIVATE, WPARAM(1), LPARAM(0));
+                self.look = Some(dark);
+            }
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.canvas.dc().0 as isize);
+            let _ = SetWindowPos(self.hwnd, None, box_x, box_y, box_w, box_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, false);
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(self.hwnd);
         }
     }
 }

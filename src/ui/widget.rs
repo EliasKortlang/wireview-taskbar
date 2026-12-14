@@ -41,6 +41,8 @@ const METER_HEIGHT: f32 = 4.0;
 const METER_PITCH: f32 = 6.0;
 const NUMBER_COLUMN: f32 = 25.0;
 const DOT_DIAMETER: f32 = 8.0;
+const GRAPH_TOP: f32 = 8.0;
+const GRAPH_HEIGHT: f32 = 24.0;
 
 pub struct App {
     pub hwnd: HWND,
@@ -67,7 +69,7 @@ pub struct App {
     /// position, the clock's left edge, when).
     tray_cache: Option<(HWND, Rect, Option<i32>, std::time::Instant)>,
     /// The last minute of readings, for the graph in the hover box.
-    history: std::collections::VecDeque<Option<[f64; 6]>>,
+    pub history: std::collections::VecDeque<Option<[f64; 6]>>,
     alarm: crate::ui::alarm::Watch,
 }
 
@@ -156,7 +158,7 @@ pub fn run(demo_imbalance: bool) {
                 tray_cache: None,
                 history: std::collections::VecDeque::with_capacity(HISTORY),
                 alarm: Default::default(),
-                tip: tooltip::Tip::new(instance.into()),
+                tip: tooltip::Tip::new(instance.into(), settings.blur),
             })
         });
 
@@ -331,10 +333,11 @@ impl App {
         self.render();
         let graph = self.graph();
         let lines = self.hover_lines();
-        if let Some(tip) = &mut self.tip {
-            tip.warning = self.settings.warning_rgb();
-            if tip.visible() && !self.message_shown {
-                tip.update(&lines, graph.as_ref(), self.scale, self.settings.theme.dark(self.theme.dark));
+        let (scale, dark) = (self.scale, self.settings.theme.dark(self.theme.dark));
+        let message_shown = self.message_shown;
+        if let Some(tip) = self.styled_tip() {
+            if tip.visible() && !message_shown {
+                tip.update(&lines, graph.as_ref(), scale, dark);
             }
         }
     }
@@ -358,6 +361,14 @@ impl App {
         })
     }
 
+    /// The hover box, in the chosen warning color and blur.
+    fn styled_tip(&mut self) -> Option<&mut tooltip::Tip> {
+        let tip = self.tip.as_mut()?;
+        tip.warning = self.settings.warning_rgb();
+        tip.opacity = self.settings.blur_opacity;
+        Some(tip)
+    }
+
     fn show_tip(&mut self) {
         let Some(bounds) = self.bounds else { return };
         if self.menu_open || !self.shown {
@@ -366,9 +377,9 @@ impl App {
         let lines = self.hover_lines();
         let graph = self.graph();
         self.message_shown = false;
-        if let Some(tip) = &mut self.tip {
-            tip.warning = self.settings.warning_rgb();
-            tip.show(&lines, graph.as_ref(), self.scale, bounds, self.settings.theme.dark(self.theme.dark));
+        let (scale, dark) = (self.scale, self.settings.theme.dark(self.theme.dark));
+        if let Some(tip) = self.styled_tip() {
+            tip.show(&lines, graph.as_ref(), scale, bounds, dark);
         }
     }
 
@@ -385,8 +396,9 @@ impl App {
         if !self.shown {
             return;
         }
-        if let Some(tip) = &mut self.tip {
-            tip.show(&[text.to_string()], None, self.scale, bounds, self.settings.theme.dark(self.theme.dark));
+        let (scale, dark) = (self.scale, self.settings.theme.dark(self.theme.dark));
+        if let Some(tip) = self.styled_tip() {
+            tip.show(&[text.to_string()], None, scale, bounds, dark);
             self.message_shown = true;
         }
         unsafe {
@@ -460,6 +472,12 @@ impl App {
 
     pub fn change(&mut self, settings: Settings) {
         let resized = settings.style != self.settings.style;
+        if settings.blur != self.settings.blur {
+            // A blurred box is another kind of window.
+            self.hide_tip();
+            self.tip = None;
+            self.tip = tooltip::Tip::new(unsafe { GetModuleHandleW(None) }.unwrap_or_default().into(), settings.blur);
+        }
         if settings.language != self.settings.language {
             crate::lang::set(settings.language);
             self.update_status.clear(); // it was in the old language
@@ -568,7 +586,7 @@ impl App {
         if self.canvas.begin(w, h, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 / 255.0 }).is_err() {
             return;
         }
-        paint(&mut self.canvas, self.settings, &self.state, self.theme, &self.separator, self.scale);
+        paint(&mut self.canvas, self.settings, &self.state, self.history.make_contiguous(), self.theme, &self.separator, self.scale);
         if self.canvas.end().is_ok() {
             self.canvas.present(self.hwnd, bounds.left, bounds.top);
         }
@@ -579,7 +597,7 @@ impl App {
 
 /// Draws a style with the given reading at scale `s`, its corner at the canvas origin. Also used for the
 /// previews in the settings window.
-pub fn paint(canvas: &mut Canvas, settings: Settings, state: &ReadingState, theme: Theme, sep: &str, s: f32) {
+pub fn paint(canvas: &mut Canvas, settings: Settings, state: &ReadingState, history: &[Option<[f64; 6]>], theme: Theme, sep: &str, s: f32) {
         let frame = state.frame.clone();
         let has_data = frame.is_some();
         let imbalance = state.imbalance;
@@ -632,6 +650,16 @@ pub fn paint(canvas: &mut Canvas, settings: Settings, state: &ReadingState, them
                 let r = px(DOT_DIAMETER, s) as f32 / 2.0;
                 let clear = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: 0.0, ..bar };
                 canvas.fill_circle(px(style.logical_size().0 as f32, s) as f32 / 2.0, px(HEIGHT as f32, s) as f32 / 2.0, r, bar, clear, 0.0);
+            }
+            Style::Graph => {
+                let (left, top, w, h) = (px(METER_LEFT, s) as f32, px(GRAPH_TOP, s) as f32, px(METER_WIDTH, s) as f32, px(GRAPH_HEIGHT, s) as f32);
+                // A faint floor, so an idle minute still reads as a graph.
+                canvas.fill_round_rect(left, top + h, w, s.max(1.0), 0.0, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: 0.35, ..text });
+                for run in total_line(history, w, h) {
+                    canvas.polyline(&run, left, top, bar, (1.5 * s).max(1.0));
+                }
+                side(canvas, &amps_label(highest, &sep), 12.0, 4.0, 18.0);
+                side(canvas, &second_line_label(SecondLine::Power, frame.as_ref(), &sep), 12.0, 20.0, 18.0);
             }
             Style::Meters => {
                 let (width, height, pitch, left) = (px(METER_WIDTH, s), px(METER_HEIGHT, s), px(METER_PITCH, s), px(METER_LEFT, s));

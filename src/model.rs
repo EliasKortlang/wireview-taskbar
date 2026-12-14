@@ -46,6 +46,13 @@ pub fn graph_lines(history: &[Option<[f64; 6]>], w: f32, h: f32, top_a: f64) -> 
         .collect()
 }
 
+/// The Graph style's line: all six wires' current added up, over the last minute, in a `w` x `h` area,
+/// newest at the right edge and scaled like the hover box's graph. A missing reading breaks the line.
+pub fn total_line(history: &[Option<[f64; 6]>], w: f32, h: f32) -> Vec<Vec<(f32, f32)>> {
+    let totals: Vec<Option<[f64; 6]>> = history.iter().map(|r| r.map(|r| [r.iter().sum(); 6])).collect();
+    graph_lines(&totals, w, h, graph_top(&totals)).swap_remove(0)
+}
+
 /// The bars in the status dot's hover box: on the graph's scale (`top_a` fills `h`), never shorter than
 /// `min`, so a wire without current still shows.
 pub fn hover_bar_heights(currents: &[f64; 6], top_a: f64, h: f32, min: f32) -> [f32; 6] {
@@ -107,22 +114,32 @@ pub fn clashes(c: Rgb, other: Rgb) -> bool {
     }
 }
 
-/// `wanted`, or when it looks like `other`, the color to pick from that's nearest to it in hue.
-pub fn free_color(wanted: Rgb, other: Rgb) -> Rgb {
-    if !clashes(wanted, other) {
-        return wanted;
-    }
-    let target = hue(wanted).unwrap_or(0.0);
-    let distance = |c: &Rgb| {
-        let d = (hue(*c).unwrap_or(0.0) - target).abs();
-        d.min(360.0 - d)
-    };
-    custom_palette(other).into_iter().min_by(|a, b| distance(a).total_cmp(&distance(b))).unwrap_or(wanted)
-}
-
 /// The colors to pick from: Windows' own, without greys and without those that look like `other`.
 pub fn custom_palette(other: Rgb) -> Vec<Rgb> {
     WINDOWS_COLORS.iter().map(|&c| Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)).filter(|&c| !clashes(c, other)).collect()
+}
+
+/// Every color the Color card shows, in order: blue (the default), white, Windows' accent color, then
+/// Windows' colors that don't look like the warning color, then the last color picked under "More
+/// colors" if it isn't one of those.
+pub fn color_choices(warning: Rgb, custom: Rgb) -> Vec<BarColor> {
+    let mut list: Vec<BarColor> = BarColor::ALL.to_vec();
+    list.extend(custom_palette(warning).into_iter().map(BarColor::Custom));
+    if !list.contains(&BarColor::Custom(custom)) && !clashes(custom, warning) {
+        list.push(BarColor::Custom(custom));
+    }
+    list
+}
+
+/// Every color the Warning color card shows: red (None, the default), then Windows' colors that
+/// don't look like the normal color, then the last one picked under "More colors" if it's new.
+pub fn warning_choices(normal: Rgb, custom: Rgb) -> Vec<Option<Rgb>> {
+    let mut list: Vec<Option<Rgb>> = vec![None];
+    list.extend(custom_palette(normal).into_iter().map(Some));
+    if custom != RED && !list.contains(&Some(custom)) && !clashes(custom, normal) {
+        list.push(Some(custom));
+    }
+    list
 }
 
 /// The display choices, named as in Windows Settings: each taskbar's display as (its number, its
@@ -194,7 +211,7 @@ pub struct Theme {
     pub accent: Rgb,
 }
 
-/// The four looks. BarsHighest is the default.
+/// The looks. BarsHighest is the default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     /// Six bars plus the highest wire's current.
@@ -206,6 +223,8 @@ pub enum Style {
     /// Six bars plus the highest wire's current and the total power.
     BarsHighestPower,
     /// Only a small dot in the status color: the least on the taskbar. Hover for the values.
+    /// The last minute of total power as a line, with the highest wire's current and the power.
+    Graph,
     Dot,
 }
 
@@ -250,13 +269,14 @@ impl BarColor {
 }
 
 impl Style {
-    pub const ALL: [Style; 5] = [Style::BarsHighest, Style::Numbers, Style::Meters, Style::BarsHighestPower, Style::Dot];
+    pub const ALL: [Style; 6] = [Style::BarsHighest, Style::Numbers, Style::Meters, Style::BarsHighestPower, Style::Graph, Style::Dot];
     pub fn name(self) -> &'static str {
         match self {
             Style::BarsHighest => "BarsHighest",
             Style::Numbers => "Numbers",
             Style::Meters => "Meters",
             Style::BarsHighestPower => "BarsHighestPower",
+            Style::Graph => "Graph",
             Style::Dot => "Dot",
         }
     }
@@ -272,6 +292,7 @@ impl Style {
                 let name = second.label();
                 crate::lang::fill(t.style_bars_second, &[&if lang.lowercase_inside() { name.to_lowercase() } else { name }])
             }
+            Style::Graph => t.style_graph.into(),
             Style::Dot => t.style_dot.into(),
         }
     }
@@ -674,19 +695,6 @@ mod tests {
     }
 
     #[test]
-    fn a_remembered_color_that_looks_like_the_other_signal_is_swapped_for_a_near_one() {
-        let orange = Rgb(0xFF, 0x8C, 0x00);
-        let blue = Rgb(0x00, 0x78, 0xD4);
-        // Fine as it is.
-        assert_eq!(free_color(orange, blue), orange);
-        // Orange warning while the bars are orange: the nearest color that doesn't look like them.
-        let swapped = free_color(orange, orange);
-        assert!(!clashes(swapped, orange));
-        assert!(custom_palette(orange).contains(&swapped));
-        assert_eq!(swapped, Rgb(0xDA, 0x3B, 0x01)); // the deep orange beside it, not a blue
-    }
-
-    #[test]
     fn each_palette_leaves_out_the_other_signal() {
         let orange = Rgb(0xFF, 0x8C, 0x00);
         let windows_red = Rgb(0xE8, 0x11, 0x23);
@@ -815,7 +823,7 @@ mod tests {
         assert_eq!(second_line_label(SecondLine::Connector, None, ","), "—");
     }
 
-    /// Writes res/icon.ico: `cargo test write_icon -- --ignored`.
+    /// Writes assets/icon.ico: `cargo test write_icon -- --ignored`.
     #[test]
     #[ignore]
     fn write_icon() {
@@ -856,7 +864,7 @@ mod tests {
         for img in &images {
             f.extend_from_slice(img);
         }
-        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/res/icon.ico"), f).unwrap();
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.ico"), f).unwrap();
     }
 
     #[test]
@@ -883,5 +891,49 @@ mod tests {
         assert_eq!(colors.len(), 35);
         assert!(colors.iter().all(|&c| !clashes(c, RED)));
         assert_eq!(colors[0], Rgb(0xFF, 0xB9, 0x00)); // Windows' order
+    }
+
+    #[test]
+    fn the_color_list_starts_with_blue_white_and_the_accent_color() {
+        let list = color_choices(RED, Rgb(0, 120, 212));
+        assert_eq!(&list[..3], &[BarColor::Blue, BarColor::White, BarColor::Accent]);
+        assert!(list.contains(&BarColor::Custom(Rgb(0x88, 0x17, 0x98))));
+        // Nothing that looks like the warning color or grey.
+        assert!(!list.iter().skip(3).any(|c| clashes(c.rgb(Theme { dark: true, accent: BLUE }), RED)));
+        // A color picked under "More colors" stays in the list, once.
+        let own = Rgb(0x12, 0x34, 0xAB);
+        let with_own = color_choices(RED, own);
+        assert_eq!(with_own.last(), Some(&BarColor::Custom(own)));
+        assert_eq!(with_own.len(), list.len() + 1);
+        assert_eq!(color_choices(RED, Rgb(0x88, 0x17, 0x98)).len(), list.len());
+    }
+
+    #[test]
+    fn the_warning_list_starts_with_red_and_leaves_out_the_normal_color() {
+        let list = warning_choices(BLUE, RED);
+        assert_eq!(list[0], None);
+        assert!(!list.contains(&Some(RED)));
+        assert!(!list.iter().flatten().any(|&c| clashes(c, BLUE)));
+        let pink = Rgb(0xE3, 0x00, 0x8C);
+        assert!(list.contains(&Some(pink)));
+        let own = Rgb(0xFF, 0x66, 0x99);
+        assert_eq!(warning_choices(BLUE, own).last(), Some(&Some(own)));
+    }
+
+    #[test]
+    fn the_graph_style_draws_the_total_current_of_the_last_minute() {
+        let r = |a: f64| Some([a / 6.0; 6]);
+        // Empty: nothing to draw.
+        assert!(total_line(&[], 50.0, 20.0).is_empty());
+        // 30 A, then a gap, then 45 A and 15 A: two runs, newest at the right edge.
+        let history = vec![r(30.0), None, r(45.0), r(15.0)];
+        let runs = total_line(&history, 59.0, 20.0);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].len(), 1);
+        assert_eq!(runs[1].last().unwrap().0, 59.0);
+        // Scaled like the hover box graph: 45 A is the highest, the top is 45 A.
+        let ys: Vec<f32> = runs.iter().flatten().map(|p| p.1).collect();
+        assert_eq!(ys.iter().copied().fold(f32::MAX, f32::min), 0.0);
+        assert!((ys[2] - 20.0 * 2.0 / 3.0).abs() < 0.01); // 15 A of 45
     }
 }

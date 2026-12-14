@@ -79,7 +79,8 @@ pub fn register() {
     let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
     crate::system::install::set_string(&key, "DisplayName", "WireView Taskbar");
     if let Some(icon) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(ICON_FILE))) {
-        if icon.exists() || crate::ui::render::save_icon_png(&icon, 96).is_ok() {
+        // Written at each start, so a new logo replaces the old one.
+        if crate::ui::render::save_icon_png(&icon, 96).is_ok() || icon.exists() {
             crate::system::install::set_string(&key, "IconUri", &icon.to_string_lossy());
         }
     }

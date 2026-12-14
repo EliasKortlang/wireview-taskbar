@@ -274,24 +274,32 @@ impl Canvas {
         }
     }
 
-    /// The app icon (six blue bars on a dark rounded square) in a `size` x `size` box.
+    /// The app icon in a `size` x `size` box: the power connector seen from the front, its outline,
+    /// latch and six pins in Windows blue, with nothing behind it, so it suits light and dark alike.
     pub fn app_icon(&self, x0: f32, y0: f32, size: i32) {
-        use crate::model::BLUE;
+        let blue = color(Rgb(0x00, 0x78, 0xD4), 1.0);
         let s = size as f32;
         let u = s / 16.0;
-        self.fill_round_rect(x0, y0, s, s, (3.0 * u).max(2.0), color(Rgb(32, 32, 32), 1.0));
-        // Whole-pixel bars with equal gaps, like the widget; four wider ones where six would blur.
-        let heights: &[f32] = if size < 24 { &[0.5, 0.95, 0.65, 0.8] } else { &[0.45, 0.7, 0.55, 0.95, 0.6, 0.8] };
-        let n = heights.len() as f32;
-        let pitch = if size < 24 { (s * 3.0 / 16.0).round() } else { (2.0 * u).round() };
-        let width = (pitch * 0.66).round().max(2.0);
-        let left = ((s - ((n - 1.0) * pitch + width)) / 2.0).round();
-        let bottom = (s - 3.0 * u).round();
-        for (i, h) in heights.iter().enumerate() {
-            let len = (h * 10.0 * u).round().max(2.0);
-            let x = left + i as f32 * pitch;
-            let radius = if width < 4.0 { 0.0 } else { (width / 2.0).min(2.0 * u) };
-            self.fill_round_rect(x0 + x, y0 + bottom - len, width, len, radius, color(BLUE, 1.0));
+        let snap = |v: f32| (v * u).round();
+        // The housing: a rounded outline, its line on whole pixels.
+        let line = (1.25 * u).round().max(1.0);
+        let (left, right, top, bottom) = (snap(1.0), snap(15.0), snap(4.0), snap(15.0));
+        self.stroke_round_rect(x0 + left + line / 2.0, y0 + top + line / 2.0, right - left - line, bottom - top - line, (2.5 * u).max(1.5), blue, line);
+        // The latch on top.
+        let (lx, lw) = (snap(5.5), snap(10.5) - snap(5.5));
+        self.fill_round_rect(x0 + lx, y0 + snap(1.5), lw, top - snap(1.5) + line, (0.75 * u).min(lw / 4.0), blue);
+        // Six pins, two rows of three, in the middle of the housing.
+        let pin = (2.0 * u).round().max(2.0);
+        let gap = (1.25 * u).round().max(1.0);
+        let (grid_w, grid_h) = (3.0 * pin + 2.0 * gap, 2.0 * pin + gap);
+        let gx = (left + (right - left - grid_w) / 2.0).round();
+        let gy = (top + (bottom - top - grid_h) / 2.0).round();
+        let corner = if pin >= 6.0 { pin / 5.0 } else { 0.0 };
+        for row in 0..2 {
+            for col in 0..3 {
+                let (x, y) = (gx + col as f32 * (pin + gap), gy + row as f32 * (pin + gap));
+                self.fill_round_rect(x0 + x, y0 + y, pin, pin, corner, blue);
+            }
         }
     }
 
@@ -408,6 +416,21 @@ mod tests {
         c.text(text, TEXT_FONT, weight, 15.0, 0.0, 0.0, 80.0, 24.0, Align::Left, color(WHITE, 1.0));
         c.end().unwrap();
         c.pixels().chunks(4).map(|p| p[3] as u64).sum()
+    }
+
+    #[test]
+    fn the_logo_has_no_tile_behind_it_so_it_suits_light_and_dark() {
+        for n in [16, 32, 96] {
+            let px = icon_pixels(n);
+            let at = |x: i32, y: i32| &px[((y * n + x) * 4) as usize..((y * n + x) * 4 + 4) as usize];
+            // The corners are see-through: no dark square on a light taskbar.
+            assert_eq!(at(0, 0)[3], 0, "{n} px");
+            assert_eq!(at(n - 1, n - 1)[3], 0, "{n} px");
+            // Everything drawn is Windows blue (#0078D4), nothing dark.
+            let solid: Vec<&[u8]> = px.chunks(4).filter(|p| p[3] == 255).collect();
+            assert!(solid.len() as i32 > n * n / 8, "{n} px: too little drawn");
+            assert!(solid.iter().all(|p| p[0] > 150 && p[2] < 40), "{n} px: not blue");
+        }
     }
 
     #[test]

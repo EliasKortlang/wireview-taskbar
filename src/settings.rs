@@ -32,11 +32,15 @@ pub struct Settings {
     pub warning_custom: Rgb,
     /// The settings window's size in logical pixels; (0, 0) until it is resized.
     pub window: (u16, u16),
+    /// The hover box on Windows' blurred acrylic instead of a solid background.
+    pub blur: bool,
+    /// How much of the hover box's own color lies over the blur, in percent.
+    pub blur_opacity: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0) }
+        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70 }
     }
 }
 
@@ -98,6 +102,10 @@ impl Settings {
                 s.second_line = l;
             }
         }
+        s.blur = flag_set(json, "HoverBlur");
+        if let Some(n) = number_value(json, "HoverOpacity") {
+            s.blur_opacity = n.min(100) as u8;
+        }
         s.auto_update = flag(json, "AutoUpdate");
         s.notify = flag(json, "AlarmNotification");
         s
@@ -111,7 +119,7 @@ impl Settings {
     pub fn to_json(self) -> String {
         let custom = if let BarColor::Custom(c) = self.color { c } else { self.custom };
         format!(
-            "{{\n  \"Color\": \"{}\",\n  \"CustomColor\": \"{}\",\n  \"WarningColor\": \"{}\",\n  \"CustomWarningColor\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {},\n  \"SecondLine\": \"{}\",\n  \"Language\": \"{}\",\n  \"SettingsWindow\": \"{}x{}\"\n}}\n",
+            "{{\n  \"Color\": \"{}\",\n  \"CustomColor\": \"{}\",\n  \"WarningColor\": \"{}\",\n  \"CustomWarningColor\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {},\n  \"SecondLine\": \"{}\",\n  \"Language\": \"{}\",\n  \"SettingsWindow\": \"{}x{}\",\n  \"HoverBlur\": {},\n  \"HoverOpacity\": {}\n}}\n",
             self.color.name(),
             hex(custom),
             if self.warning.is_some() { "Custom" } else { "Red" },
@@ -125,7 +133,9 @@ impl Settings {
             self.second_line.name(),
             self.language.map_or("System", Lang::code),
             self.window.0,
-            self.window.1
+            self.window.1,
+            self.blur,
+            self.blur_opacity
         )
     }
 
@@ -159,6 +169,19 @@ pub fn parse_hex(s: &str) -> Option<Rgb> {
 
 pub fn hex(c: Rgb) -> String {
     format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2)
+}
+
+/// Whether `"key": true` is in the file.
+fn flag_set(json: &str, key: &str) -> bool {
+    let Some(i) = json.find(&format!("\"{key}\"")) else { return false };
+    json[i + key.len() + 2..].trim_start().strip_prefix(':').unwrap_or("").trim_start().starts_with("true")
+}
+
+/// The whole number after `"key":`, if there is one.
+fn number_value(json: &str, key: &str) -> Option<u32> {
+    let after_key = &json[json.find(&format!("\"{key}\""))? + key.len() + 2..];
+    let digits: String = after_key.trim_start().strip_prefix(':')?.trim_start().chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 /// The string after `"key":`, if there is one.
@@ -273,8 +296,21 @@ mod tests {
     }
 
     #[test]
+    fn blurred_hover_box_is_off_until_turned_on() {
+        assert!(!Settings::default().blur);
+        assert_eq!(Settings::default().blur_opacity, 70);
+        assert!(!Settings::parse("{}").blur); // an old file
+        let on = Settings { blur: true, blur_opacity: 45, ..Settings::default() };
+        assert!(on.to_json().contains("\"HoverBlur\": true"));
+        assert!(on.to_json().contains("\"HoverOpacity\": 45"));
+        assert_eq!(Settings::parse(&on.to_json()), on);
+        assert_eq!(Settings::parse(r#"{"HoverOpacity": 250}"#).blur_opacity, 100);
+        assert_eq!(Settings::parse(r#"{"HoverOpacity": "x"}"#).blur_opacity, 70);
+    }
+
+    #[test]
     fn defaults() {
-        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0) });
+        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70 });
     }
 
     #[test]
