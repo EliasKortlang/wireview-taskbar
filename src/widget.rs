@@ -57,6 +57,11 @@ pub struct App {
     /// The last update check's outcome, for the settings window.
     pub update_status: String,
     pub checking: bool,
+    /// The taskbar the widget sits on.
+    taskbar: HWND,
+    /// Where a secondary taskbar's clock starts, asked of UI Automation now and then: (taskbar, its
+    /// position, the clock's left edge, when).
+    tray_cache: Option<(HWND, Rect, Option<i32>, std::time::Instant)>,
 }
 
 thread_local! {
@@ -70,6 +75,8 @@ pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 pub fn run(demo_imbalance: bool) {
     unsafe {
+        // UI Automation, used to find the clock on the taskbars of other displays, needs COM here.
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -115,6 +122,8 @@ pub fn run(demo_imbalance: bool) {
                 theme: win::theme(),
                 update_status: String::new(),
                 checking: false,
+                taskbar: HWND::default(),
+                tray_cache: None,
                 tip: tooltip::Tip::new(instance.into()),
             })
         });
@@ -166,7 +175,7 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
 
 unsafe extern "system" fn on_reorder(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
     with_app(|app| {
-        if app.shown && !app.menu_open && win::is_above(win::find("Shell_TrayWnd"), app.hwnd) {
+        if app.shown && !app.menu_open && win::is_above(app.taskbar, app.hwnd) {
             app.update_placement();
         }
     });
@@ -390,11 +399,17 @@ impl App {
     }
 
     pub fn update_placement(&mut self) {
-        let taskbar = win::find("Shell_TrayWnd");
-        let tray = win::find_child(taskbar, "TrayNotifyWnd");
+        let bars = win::taskbars();
+        let pick = choose_taskbar(self.settings.display, &bars.iter().map(|b| (b.display, b.main)).collect::<Vec<_>>());
+        let (taskbar, main) = pick.map_or((HWND::default(), true), |i| (bars[i].hwnd, bars[i].main));
+        if taskbar != self.taskbar {
+            self.taskbar = taskbar;
+            self.bounds = None;
+        }
         let monitor = win::monitor_of(taskbar);
+        let tray = if main { win::rect_of(win::find_child(taskbar, "TrayNotifyWnd")) } else { self.secondary_tray(taskbar) };
         let mut target = None;
-        if let (Some(tb), Some(tr), Some(mon)) = (win::rect_of(taskbar), win::rect_of(tray), win::monitor_rect(monitor, false)) {
+        if let (Some(tb), Some(tr), Some(mon)) = (win::rect_of(taskbar), tray, win::monitor_rect(monitor, false)) {
             if !self.fullscreen_app_on(taskbar, mon) {
                 let dpi = unsafe { GetDpiForWindow(taskbar) };
                 let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
@@ -436,6 +451,18 @@ impl App {
             }
         }
         self.shown = true;
+    }
+
+    /// The clock area of a taskbar on another display, which has no tray window: from UI Automation,
+    /// asked again when the taskbar moves or every few seconds (the clock's width changes with the time).
+    fn secondary_tray(&mut self, taskbar: HWND) -> Option<Rect> {
+        let tb = win::rect_of(taskbar)?;
+        let fresh = matches!(self.tray_cache, Some((h, r, _, t)) if h == taskbar && r == tb && t.elapsed().as_secs() < 5);
+        if !fresh {
+            self.tray_cache = Some((taskbar, tb, win::tray_left(taskbar), std::time::Instant::now()));
+        }
+        let left = self.tray_cache.and_then(|c| c.2).filter(|&l| l > tb.left && l <= tb.right).unwrap_or(tb.right);
+        Some(Rect { left, ..tb })
     }
 
     fn fullscreen_app_on(&self, taskbar: HWND, monitor: Rect) -> bool {

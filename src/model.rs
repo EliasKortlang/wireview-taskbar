@@ -11,6 +11,22 @@ pub enum BarColor {
     Accent,
 }
 
+/// The number Windows gives a display ("\\.\DISPLAY2" is 2), as in Settings > Display.
+pub fn display_number(device: &str) -> Option<u8> {
+    device.strip_prefix("\\\\.\\DISPLAY")?.parse().ok()
+}
+
+/// Which taskbar shows the widget: the one on display `wanted` (0: the main one), or the main one when
+/// that display has no taskbar (unplugged, or Windows shows the taskbar on the main display only).
+/// `taskbars`: each taskbar's display number and whether it's the main taskbar.
+pub fn choose_taskbar(wanted: u8, taskbars: &[(u8, bool)]) -> Option<usize> {
+    let main = taskbars.iter().position(|t| t.1);
+    if wanted == 0 {
+        return main;
+    }
+    taskbars.iter().position(|t| t.0 == wanted).or(main)
+}
+
 /// Light or dark for the menu, hover box and windows: Windows' own setting unless chosen here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -233,7 +249,7 @@ pub fn tooltip_lines(frame: Option<&Frame>, imbalance: bool, sep: &str) -> Vec<S
     };
     let mut lines = Vec::new();
     if imbalance {
-        lines.push("CURRENT IMBALANCE (WireView alarm)".into());
+        lines.push("Current imbalance: check the power connector".into());
     }
     for i in 0..6 {
         lines.push(format!("Wire {}: {} A  {} V", i + 1, number(f.current_a[i], 2, sep), number(f.voltage_v[i], 2, sep)));
@@ -330,6 +346,26 @@ pub fn hide_for_fullscreen(notification_state: Option<i32>, on_taskbar_monitor: 
 mod tests {
     use super::*;
     use crate::device::tests::frame_bytes;
+
+    #[test]
+    fn display_numbers_come_from_the_device_name() {
+        assert_eq!(display_number("\\\\.\\DISPLAY1"), Some(1));
+        assert_eq!(display_number("\\\\.\\DISPLAY12"), Some(12));
+        assert_eq!(display_number("\\\\.\\DISPLAY"), None);
+        assert_eq!(display_number("garbage"), None);
+    }
+
+    #[test]
+    fn widget_goes_to_the_chosen_taskbar_or_else_the_main_one() {
+        // (display number, is the main taskbar)
+        let bars = [(2, true), (1, false), (3, false)];
+        assert_eq!(choose_taskbar(0, &bars), Some(0));
+        assert_eq!(choose_taskbar(1, &bars), Some(1));
+        assert_eq!(choose_taskbar(3, &bars), Some(2));
+        assert_eq!(choose_taskbar(2, &bars), Some(0)); // the main display chosen by number
+        assert_eq!(choose_taskbar(7, &bars), Some(0)); // unplugged: back to the main taskbar
+        assert_eq!(choose_taskbar(1, &[]), None);
+    }
 
     #[test]
     fn bar_scales_to_ten_amps_with_a_minimum_stub() {
@@ -446,7 +482,7 @@ mod tests {
         assert_eq!(lines[7], "Temp in/out: 25,3 / 30,1 °C");
         assert_eq!(lines.len(), 8); // the unplugged probes are left out
         let alarm = tooltip_lines(Some(&f), true, ",");
-        assert_eq!(alarm[0], "CURRENT IMBALANCE (WireView alarm)");
+        assert_eq!(alarm[0], "Current imbalance: check the power connector");
         assert_eq!(tooltip_lines(None, false, ","), vec!["WireView Pro II: not found or port busy"]);
     }
 

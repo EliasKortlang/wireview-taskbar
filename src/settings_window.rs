@@ -32,6 +32,8 @@ const TILE_H: f32 = 52.0;
 const TILE_GAP: f32 = 8.0;
 const FONT: f32 = 14.0;
 const SMALL: f32 = 12.0;
+const INFO_FONT: f32 = 13.0;
+const INFO_LABEL: f32 = 92.0; // the color names' column in the info box
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
@@ -39,6 +41,8 @@ enum Hit {
     Color(usize),
     Weight(usize),
     Theme(usize),
+    /// A display's number; 0 is the main display.
+    Display(u8),
     Autostart,
     AutoUpdate,
     CheckNow,
@@ -75,6 +79,8 @@ struct View {
     autostart: bool,
     status: String,
     checking: bool,
+    /// The numbers of the other displays that have a taskbar.
+    other_displays: Vec<u8>,
 }
 
 fn view() -> Option<View> {
@@ -87,6 +93,7 @@ fn view() -> Option<View> {
         autostart: autostart_enabled(),
         status: app.update_status.clone(),
         checking: app.checking,
+        other_displays: win::taskbars().iter().filter(|b| !b.main && b.display > 0).map(|b| b.display).collect(),
     })
 }
 
@@ -276,6 +283,7 @@ fn act(hit: Hit) {
                     Hit::Weight(i) => s.weight = TextWeight::MENU_ORDER[i],
                     Hit::AutoUpdate => s.auto_update = !s.auto_update,
                     Hit::Theme(i) => s.theme = ThemeMode::ALL[i],
+                    Hit::Display(n) => s.display = n,
                     _ => {}
                 }
                 if s != app.settings {
@@ -337,17 +345,32 @@ impl Window {
         let label_h = u(20.0);
         let tiles_h = u(TILE_H) + u(6.0) + u(32.0);
         let row = u(68.0);
-        let heights = [u(CARD_PAD) + label_h + u(12.0) + tiles_h + u(CARD_PAD) - u(4.0), row, row, row, row, row, row];
-        // Page title, then two groups under headings: Appearance (cards 0-2) and General (3-5).
+        // The info box: what the colors mean, one wrapped line or two per color.
+        let info_text_x = u(CARD_PAD) + u(20.0) + u(INFO_LABEL);
+        let info_text_w = card_w - info_text_x - u(CARD_PAD);
+        let info_rows: Vec<(Rgb, &str, f32, Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>)> = [
+            (bar_color(v.settings.color, false, true, v.theme), "Normal", "The current is spread evenly over the six 12 V wires."),
+            (RED, "Imbalance", "Some wires carry much more current than others: the WireView's own alarm. Check that the power connector is pushed in fully at both ends."),
+            (GREY, "No reading", "The WireView isn't connected, or another app is using it, such as WireView's own software."),
+        ]
+        .into_iter()
+        .map(|(rgb, name, text)| {
+            let layout = self.canvas.paragraph(text, TEXT_FONT, 400, INFO_FONT * s, info_text_w);
+            let h = layout.as_ref().map_or(u(20.0), |l| Canvas::layout_height(l).max(u(20.0)));
+            (rgb, name, h, layout)
+        })
+        .collect();
+        let info_h = u(CARD_PAD) + u(20.0) + u(10.0) + info_rows.iter().map(|r| r.2 + u(8.0)).sum::<f32>() - u(8.0) + u(CARD_PAD);
+        let heights = [info_h, u(CARD_PAD) + label_h + u(12.0) + tiles_h + u(CARD_PAD) - u(4.0), row, row, row, row, row, row, row];
+        // Page title and the info box, then two groups under headings: Appearance (cards 1-4) and
+        // General (5-8).
         let title_h = u(40.0);
         let mut tops = Vec::new();
         let mut headings = Vec::new();
         let mut y = u(PAD) + title_h + u(16.0);
         for (i, h) in heights.iter().enumerate() {
-            if i == 0 || i == 4 {
-                if i == 4 {
-                    y += u(SECTION_GAP) - u(CARD_GAP);
-                }
+            if i == 1 || i == 5 {
+                y += u(SECTION_GAP) - u(CARD_GAP);
                 headings.push(y);
                 y += u(HEADING) + u(8.0);
             }
@@ -381,10 +404,26 @@ impl Window {
             }
         };
 
-        // 1. Style: live previews.
+        // 0. What the colors mean, like a Windows 11 info bar.
         card_box(c, 0);
-        c.text("Style", TEXT_FONT, 400, FONT * s, inner_x, tops[0] + u(CARD_PAD), w, label_h, Align::Left, p.text);
-        let tiles_y = tops[0] + u(CARD_PAD) + label_h + u(12.0);
+        let (ix, iy) = (inner_x, tops[0] + u(CARD_PAD));
+        c.fill_circle(ix + u(8.0), iy + u(10.0), u(8.0), color(accent, 1.0), color(accent, 0.0), 0.0);
+        c.text("i", TEXT_FONT, 700, 11.0 * s, ix, iy + u(1.0), u(16.0), u(18.0), Align::Center, p.on_accent);
+        c.text("What the colors mean", TEXT_FONT, 600, FONT * s, ix + u(28.0), iy, w, u(20.0), Align::Left, p.text);
+        let mut ry = iy + u(20.0) + u(10.0);
+        for (rgb, name, h, layout) in &info_rows {
+            c.fill_circle(ix + u(8.0), ry + u(10.0), u(5.0), color(*rgb, 1.0), color(*rgb, 0.0), 0.0);
+            c.text(name, TEXT_FONT, 600, INFO_FONT * s, ix + u(28.0), ry, u(INFO_LABEL), u(20.0), Align::Left, p.text);
+            if let Some(l) = layout {
+                c.draw_layout(l, card_x + info_text_x, ry + u(1.0), p.secondary);
+            }
+            ry += h + u(8.0);
+        }
+
+        // 1. Style: live previews.
+        card_box(c, 1);
+        c.text("Style", TEXT_FONT, 400, FONT * s, inner_x, tops[1] + u(CARD_PAD), w, label_h, Align::Left, p.text);
+        let tiles_y = tops[1] + u(CARD_PAD) + label_h + u(12.0);
         // The previews follow the window's theme, so they never stand out as black boxes on a light page.
         let taskbar_bg = if v.theme.dark { color(Rgb(28, 28, 28), 1.0) } else { color(Rgb(243, 243, 243), 1.0) };
         for (i, style) in Style::ALL.into_iter().enumerate() {
@@ -437,24 +476,24 @@ impl Window {
         };
 
         // 2. Color.
-        card_box(c, 1);
-        label(c, "Color", 1, None);
+        card_box(c, 2);
+        label(c, "Color", 2, None);
         let colors = BarColor::ALL
             .into_iter()
             .enumerate()
             .map(|(i, bc)| (bc.label(v.taskbar).to_string(), None, 400, v.settings.color == bc, Hit::Color(i)))
             .collect();
-        radios(c, &mut targets, 1, colors);
+        radios(c, &mut targets, 2, colors);
 
         // 3. Text weight: each option in its own weight.
-        card_box(c, 2);
-        label(c, "Text weight", 2, None);
+        card_box(c, 3);
+        label(c, "Text weight", 3, None);
         let weights = TextWeight::MENU_ORDER
             .into_iter()
             .enumerate()
             .map(|(i, wt)| (wt.name().to_string(), None, wt.value(), v.settings.weight == wt, Hit::Weight(i)))
             .collect();
-        radios(c, &mut targets, 2, weights);
+        radios(c, &mut targets, 3, weights);
 
         // Windows 11 toggle switch with "On"/"Off" before it.
         let toggle = |c: &mut Canvas, targets: &mut Vec<(Hit, f32, f32, f32, f32)>, i: usize, on: bool, hit: Hit| {
@@ -475,36 +514,45 @@ impl Window {
         };
 
         // 4. Theme for menus and windows.
-        card_box(c, 3);
-        label(c, "Theme", 3, Some("Menus and windows"));
+        card_box(c, 4);
+        label(c, "Theme", 4, Some("Menus and windows"));
         let themes = ThemeMode::ALL
             .into_iter()
             .enumerate()
             .map(|(i, t)| (t.name().to_string(), None, 400, v.settings.theme == t, Hit::Theme(i)))
             .collect();
-        radios(c, &mut targets, 3, themes);
+        radios(c, &mut targets, 4, themes);
 
-        // 5. Start with Windows.
-        card_box(c, 4);
-        label(c, "Start with Windows", 4, Some("Show the widget after you sign in"));
-        toggle(c, &mut targets, 4, v.autostart, Hit::Autostart);
-
-        // 6. Automatic updates.
+        // 5. Which display's taskbar.
         card_box(c, 5);
-        label(c, "Update automatically", 5, Some("Install new versions from GitHub by itself"));
-        toggle(c, &mut targets, 5, v.settings.auto_update, Hit::AutoUpdate);
+        let shown = if v.other_displays.contains(&v.settings.display) { v.settings.display } else { 0 };
+        let mut displays = vec![("Main display".to_string(), None, 400, shown == 0, Hit::Display(0))];
+        displays.extend(v.other_displays.iter().map(|&n| (format!("Display {n}"), None, 400, shown == n, Hit::Display(n))));
+        let hint = if v.other_displays.is_empty() { "Turn on \"Show my taskbar on all displays\" in Windows for more" } else { "The taskbar that shows the widget" };
+        label(c, "Display", 5, Some(hint));
+        radios(c, &mut targets, 5, displays);
 
-        // 7. Version and "Check for updates".
+        // 6. Start with Windows.
         card_box(c, 6);
+        label(c, "Start with Windows", 6, Some("Show the widget after you sign in"));
+        toggle(c, &mut targets, 6, v.autostart, Hit::Autostart);
+
+        // 7. Automatic updates.
+        card_box(c, 7);
+        label(c, "Update automatically", 7, Some("Install new versions from GitHub by itself"));
+        toggle(c, &mut targets, 7, v.settings.auto_update, Hit::AutoUpdate);
+
+        // 8. Version and "Check for updates".
+        card_box(c, 8);
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
         let status = if v.checking { "Checking for updates…".to_string() } else { v.status.clone() };
         if status.is_empty() {
-            label(c, &version, 6, None);
+            label(c, &version, 8, None);
         } else {
-            label(c, &version, 6, Some(&status));
+            label(c, &version, 8, Some(&status));
         }
         let (bw, bh) = (u(160.0), u(32.0));
-        let (bx, by) = (inner_r - bw, tops[6] + ((heights[6] - bh) / 2.0).round());
+        let (bx, by) = (inner_r - bw, tops[8] + ((heights[8] - bh) / 2.0).round());
         let st = state(Hit::CheckNow);
         c.fill_round_rect(bx, by, bw, bh, u(4.0), p.button[st]);
         c.stroke_round_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);

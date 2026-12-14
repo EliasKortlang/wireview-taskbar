@@ -136,7 +136,7 @@ impl Tip {
         self.canvas.fill_round_rect(sx, sy, box_w as f32, box_h as f32, radius, color(background, 1.0));
         self.canvas.stroke_round_rect(sx + 0.5, sy + 0.5, box_w as f32 - 1.0, box_h as f32 - 1.0, radius, color(border, 1.0), 1.0);
         for (i, line) in lines.iter().enumerate() {
-            let c = if i == 0 && line.starts_with("CURRENT IMBALANCE") { RED } else { ink };
+            let c = if i == 0 && line.starts_with("Current imbalance") { RED } else { ink };
             let y = sy + pad_y + i as f32 * line_h;
             self.canvas.text(line, TEXT_FONT, 400, font, sx + pad_x, y, text_w + 1.0, line_h, Align::Left, color(c, 1.0));
         }

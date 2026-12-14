@@ -15,11 +15,13 @@ pub struct Settings {
     pub auto_update: bool,
     /// Light or dark menus and windows; System follows Windows.
     pub theme: ThemeMode,
+    /// The display whose taskbar shows the widget; 0 is the main display.
+    pub display: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System }
+        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0 }
     }
 }
 
@@ -47,6 +49,9 @@ impl Settings {
                 s.theme = t;
             }
         }
+        if let Some(v) = string_value(json, "Display") {
+            s.display = v.strip_prefix("Display ").and_then(|n| n.parse().ok()).unwrap_or(0);
+        }
         if let Some(i) = json.find("\"AutoUpdate\"") {
             let after = json[i + 12..].trim_start().strip_prefix(':').unwrap_or("").trim_start();
             s.auto_update = !after.starts_with("false");
@@ -56,12 +61,13 @@ impl Settings {
 
     pub fn to_json(self) -> String {
         format!(
-            "{{\n  \"Color\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\"\n}}\n",
+            "{{\n  \"Color\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\"\n}}\n",
             self.color.name(),
             self.style.name(),
             self.weight.name(),
             self.auto_update,
-            self.theme.name()
+            self.theme.name(),
+            if self.display == 0 { "Main".to_string() } else { format!("Display {}", self.display) }
         )
     }
 
@@ -132,13 +138,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_choice_is_saved() {
+        assert_eq!(Settings::default().display, 0); // the main display's taskbar
+        let s = Settings { display: 2, ..Settings::default() };
+        assert_eq!(Settings::parse(&s.to_json()).display, 2);
+        assert_eq!(Settings::parse("{ \"Display\": \"Main\" }").display, 0);
+        assert_eq!(Settings::parse("{ \"Display\": \"Display 1\" }").display, 1);
+        assert_eq!(Settings::parse("{ \"Display\": \"nonsense\" }").display, 0);
+    }
+
+    #[test]
     fn defaults() {
-        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System });
+        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0 });
     }
 
     #[test]
     fn round_trips() {
-        let s = Settings { color: BarColor::White, style: Style::Meters, weight: TextWeight::Bold, auto_update: false, theme: ThemeMode::Dark };
+        let s = Settings { color: BarColor::White, style: Style::Meters, weight: TextWeight::Bold, auto_update: false, theme: ThemeMode::Dark, display: 0 };
         assert_eq!(Settings::parse(&s.to_json()), s);
         assert!(!Settings::parse(r#"{"AutoUpdate": false}"#).auto_update);
         assert!(Settings::parse(r#"{"Color":"Blue"}"#).auto_update); // on unless turned off
@@ -149,13 +165,13 @@ mod tests {
     #[test]
     fn reads_the_old_apps_file() {
         let s = Settings::parse("{\n  \"Color\": \"White\",\n  \"Style\": \"BarsHighestPower\"\n}");
-        assert_eq!(s, Settings { color: BarColor::White, style: Style::BarsHighestPower, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System });
+        assert_eq!(s, Settings { color: BarColor::White, style: Style::BarsHighestPower, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0 });
     }
 
     #[test]
     fn bad_values_reset_only_that_setting() {
         let s = Settings::parse(r#"{"Color":"Purple","Style":"Numbers","TextWeight":99}"#);
-        assert_eq!(s, Settings { color: BarColor::Blue, style: Style::Numbers, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System });
+        assert_eq!(s, Settings { color: BarColor::Blue, style: Style::Numbers, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0 });
         assert_eq!(Settings::parse("{not json"), Settings::default());
         assert_eq!(Settings::parse(""), Settings::default());
     }

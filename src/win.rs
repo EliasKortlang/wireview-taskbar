@@ -41,6 +41,71 @@ pub fn monitor_rect(monitor: HMONITOR, work_area: bool) -> Option<Rect> {
     Some(Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
 }
 
+/// A taskbar: the main one, or one Windows shows on another display.
+pub struct Taskbar {
+    pub hwnd: HWND,
+    /// Its display's number, as in Settings > Display (0 if unknown).
+    pub display: u8,
+    pub main: bool,
+}
+
+/// Every taskbar, the main one first.
+pub fn taskbars() -> Vec<Taskbar> {
+    let mut bars = Vec::new();
+    let main = find("Shell_TrayWnd");
+    if !main.is_invalid() {
+        bars.push(Taskbar { hwnd: main, display: display_of(main), main: true });
+    }
+    let class = wide("Shell_SecondaryTrayWnd");
+    let mut h = HWND::default();
+    loop {
+        h = unsafe { FindWindowExW(None, h, PCWSTR(class.as_ptr()), PCWSTR::null()) }.unwrap_or_default();
+        if h.is_invalid() || bars.len() > 16 {
+            break;
+        }
+        bars.push(Taskbar { hwnd: h, display: display_of(h), main: false });
+    }
+    bars
+}
+
+/// The number of the display a window is on.
+fn display_of(hwnd: HWND) -> u8 {
+    let mut info = MONITORINFOEXW { monitorInfo: MONITORINFO { cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32, ..Default::default() }, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(monitor_of(hwnd), &mut info as *mut _ as *mut MONITORINFO) }.as_bool() {
+        return 0;
+    }
+    let n = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+    crate::model::display_number(&String::from_utf16_lossy(&info.szDevice[..n])).unwrap_or(0)
+}
+
+/// Where the clock and tray icons start on a taskbar, asked of Windows' UI Automation: the taskbars on
+/// other displays draw their clock without a window of its own. None if it has none.
+pub fn tray_left(taskbar: HWND) -> Option<i32> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Accessibility::*;
+    unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let root = uia.ElementFromHandle(taskbar).ok()?;
+        // One round trip to Explorer: every element with its class and position.
+        let cache = uia.CreateCacheRequest().ok()?;
+        cache.AddProperty(UIA_ClassNamePropertyId).ok()?;
+        cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+        let all = root.FindAllBuildCache(TreeScope_Descendants, &uia.CreateTrueCondition().ok()?, &cache).ok()?;
+        let mut left: Option<i32> = None;
+        for i in 0..all.Length().ok()? {
+            let Ok(e) = all.GetElement(i) else { continue };
+            if e.CachedClassName().is_ok_and(|c| c.to_string().starts_with("SystemTray.")) {
+                if let Ok(r) = e.CachedBoundingRectangle() {
+                    if r.right > r.left {
+                        left = Some(left.map_or(r.left, |l| l.min(r.left)));
+                    }
+                }
+            }
+        }
+        left
+    }
+}
+
 pub fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
