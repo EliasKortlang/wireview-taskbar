@@ -7,4 +7,5 @@ pub mod popup;
 pub mod render;
 pub mod settings_window;
 pub mod tooltip;
+pub mod tray;
 pub mod widget;

@@ -49,8 +49,8 @@ const INFO_LABEL: f32 = 92.0; // the narrowest the color names' column in the in
 const BUTTON_H: f32 = 32.0;
 const COMBO_W: f32 = 200.0;
 /// How many cards the page has, and the first one under the General heading.
-const CARDS: usize = 15;
-const FIRST_GENERAL: usize = 8;
+const CARDS: usize = 17;
+const FIRST_GENERAL: usize = 9;
 /// Moves the page a little at a time after a turn of the mouse wheel.
 const SCROLL_TIMER: usize = 7;
 
@@ -78,6 +78,8 @@ enum Hit {
     Notify,
     TestAlarm,
     Autostart,
+    TrayIcon,
+    DotGraph,
     AutoUpdate,
     CheckNow,
     /// The "More colors" panel: its spectrum, brightness slider, hex box and buttons, and the dimmed
@@ -618,6 +620,8 @@ fn act(hwnd: HWND, hit: Hit) {
                 }
                 Hit::Blur => s.blur = !s.blur,
                 Hit::AutoUpdate => s.auto_update = !s.auto_update,
+                Hit::TrayIcon => s.tray_icon = !s.tray_icon,
+                Hit::DotGraph => s.dot_graph = !s.dot_graph,
                 Hit::Notify => s.notify = !s.notify,
                 _ => {}
             })
@@ -825,18 +829,20 @@ impl Window {
 
         // The cards with a label and controls: (card, icon, label, hint, the controls' width). The
         // controls go under the label when they don't fit beside it.
-        let rows: [(usize, &str, &str, Option<&str>, f32); 11] = [
+        let rows: [(usize, &str, &str, Option<&str>, f32); 13] = [
             (2, "\u{E8FD}", t.second_line, Some(t.second_line_hint), second_w),
             (5, "\u{E8DD}", t.text_weight, None, weight_w),
             (6, "\u{E706}", t.theme, Some(t.theme_hint), theme_w),
             (7, "\u{E81E}", t.hover_blur, Some(t.hover_blur_hint), blur_w),
-            (8, "\u{E774}", t.language, None, language_w),
-            (9, "\u{E7F4}", t.display, Some(display_hint), display_w),
-            (10, "\u{E8E5}", t.wireview_app, Some(app_text.as_str()), browse_w),
-            (11, "\u{EA8F}", t.alarm_notification, Some(t.alarm_hint), test_w + u(16.0) + toggle_w),
-            (12, "\u{E7E8}", t.start_with_windows, Some(t.start_hint), toggle_w),
-            (13, "\u{E777}", t.update_auto, Some(t.update_auto_hint), toggle_w),
-            (14, "\u{E946}", version.as_str(), (!status.is_empty()).then_some(status.as_str()), check_w),
+            (8, "\u{E9D2}", t.dot_graph, Some(t.dot_graph_hint), toggle_w),
+            (9, "\u{E774}", t.language, None, language_w),
+            (10, "\u{E7F4}", t.display, Some(display_hint), display_w),
+            (11, "\u{E8E5}", t.wireview_app, Some(app_text.as_str()), browse_w),
+            (12, "\u{EA8F}", t.alarm_notification, Some(t.alarm_hint), test_w + u(16.0) + toggle_w),
+            (13, "\u{E7E8}", t.start_with_windows, Some(t.start_hint), toggle_w),
+            (14, "\u{E7C4}", t.tray_icon, Some(t.tray_icon_hint), toggle_w),
+            (15, "\u{E777}", t.update_auto, Some(t.update_auto_hint), toggle_w),
+            (16, "\u{E946}", version.as_str(), (!status.is_empty()).then_some(status.as_str()), check_w),
         ];
         let mut under = [false; CARDS];
         let mut controls_w = [0.0f32; CARDS];
@@ -885,9 +891,11 @@ impl Window {
             row_h(12),
             row_h(13),
             row_h(14),
+            row_h(15),
+            row_h(16),
         ];
-        // Page title and the info box, then two groups under headings: Appearance (cards 1-7) and
-        // General (8-14).
+        // Page title and the info box, then two groups under headings: Appearance (cards 1-8) and
+        // General (9-16).
         let title_h = u(40.0);
         let mut tops = Vec::new();
         let mut headings = Vec::new();
@@ -1103,43 +1111,53 @@ impl Window {
             opacity_track = (track_x + knob, travel);
         }
 
-        // 8. Language.
+        // 8. The graph in the status dot's hover box.
         card_box(c, 8);
-        label(c, 8, rows[4].1, t.language, None);
-        combo_box(c, &mut targets, Hit::Language, language, 8, language_w);
+        label(c, 8, rows[4].1, t.dot_graph, Some(t.dot_graph_hint));
+        toggle(c, &mut targets, 8, v.settings.dot_graph, Hit::DotGraph);
 
-        // 9. Which display's taskbar, by the monitors' own names.
+        // 9. Language.
         card_box(c, 9);
+        label(c, 9, rows[5].1, t.language, None);
+        combo_box(c, &mut targets, Hit::Language, language, 9, language_w);
+
+        // 10. Which display's taskbar, by the monitors' own names.
+        card_box(c, 10);
         let shown = if self.displays.iter().any(|d| d.0 == v.settings.display) { v.settings.display } else { 0 };
         let shown_name = self.displays.iter().find(|d| d.0 == shown).map_or(String::new(), |d| d.1.clone());
-        label(c, 9, rows[5].1, t.display, Some(display_hint));
-        combo_box(c, &mut targets, Hit::Display, &shown_name, 9, display_w);
+        label(c, 10, rows[6].1, t.display, Some(display_hint));
+        combo_box(c, &mut targets, Hit::Display, &shown_name, 10, display_w);
 
-        // 10. The WireView app the widget opens on a double-click.
-        card_box(c, 10);
-        label(c, 10, rows[6].1, t.wireview_app, Some(&app_text));
-        push_button(c, &mut targets, Hit::Browse, t.browse, None, anchor(10).0 - browse_w, button_y(10), browse_w);
-
-        // 11. The alarm as a Windows notification, with a test.
+        // 11. The WireView app the widget opens on a double-click.
         card_box(c, 11);
-        label(c, 11, rows[7].1, t.alarm_notification, Some(t.alarm_hint));
-        let toggle_left = toggle(c, &mut targets, 11, v.settings.notify, Hit::Notify);
-        push_button(c, &mut targets, Hit::TestAlarm, t.send_test, None, toggle_left - u(16.0) - test_w, button_y(11), test_w);
+        label(c, 11, rows[7].1, t.wireview_app, Some(&app_text));
+        push_button(c, &mut targets, Hit::Browse, t.browse, None, anchor(11).0 - browse_w, button_y(11), browse_w);
 
-        // 12. Start with Windows.
+        // 12. The alarm as a Windows notification, with a test.
         card_box(c, 12);
-        label(c, 12, rows[8].1, t.start_with_windows, Some(t.start_hint));
-        toggle(c, &mut targets, 12, v.autostart, Hit::Autostart);
+        label(c, 12, rows[8].1, t.alarm_notification, Some(t.alarm_hint));
+        let toggle_left = toggle(c, &mut targets, 12, v.settings.notify, Hit::Notify);
+        push_button(c, &mut targets, Hit::TestAlarm, t.send_test, None, toggle_left - u(16.0) - test_w, button_y(12), test_w);
 
-        // 13. Automatic updates.
+        // 13. Start with Windows.
         card_box(c, 13);
-        label(c, 13, rows[9].1, t.update_auto, Some(t.update_auto_hint));
-        toggle(c, &mut targets, 13, v.settings.auto_update, Hit::AutoUpdate);
+        label(c, 13, rows[9].1, t.start_with_windows, Some(t.start_hint));
+        toggle(c, &mut targets, 13, v.autostart, Hit::Autostart);
 
-        // 14. Version and "Check for updates".
+        // 14. The icon under "Show hidden icons".
         card_box(c, 14);
-        label(c, 14, rows[10].1, &version, (!status.is_empty()).then_some(status.as_str()));
-        push_button(c, &mut targets, Hit::CheckNow, t.menu_check_updates, Some("\u{E895}"), anchor(14).0 - check_w, button_y(14), check_w);
+        label(c, 14, rows[10].1, t.tray_icon, Some(t.tray_icon_hint));
+        toggle(c, &mut targets, 14, v.settings.tray_icon, Hit::TrayIcon);
+
+        // 15. Automatic updates.
+        card_box(c, 15);
+        label(c, 15, rows[11].1, t.update_auto, Some(t.update_auto_hint));
+        toggle(c, &mut targets, 15, v.settings.auto_update, Hit::AutoUpdate);
+
+        // 16. Version and "Check for updates".
+        card_box(c, 16);
+        label(c, 16, rows[12].1, &version, (!status.is_empty()).then_some(status.as_str()));
+        push_button(c, &mut targets, Hit::CheckNow, t.menu_check_updates, Some("\u{E895}"), anchor(16).0 - check_w, button_y(16), check_w);
         self.opacity = opacity_track;
 
         // The "More colors" panel: a Windows 11 dialog over the dimmed page.

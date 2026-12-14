@@ -6,7 +6,7 @@ use crate::ui::render::{color, Align, Canvas, TEXT_FONT};
 use crate::settings::Settings;
 use crate::device::serial;
 use crate::system::win;
-use crate::ui::{menu, tooltip};
+use crate::ui::{menu, tooltip, tray};
 use std::cell::RefCell;
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -162,6 +162,9 @@ pub fn run(demo_imbalance: bool) {
             })
         });
 
+        if settings.tray_icon {
+            tray::add(hwnd);
+        }
         SetTimer(hwnd, TIMER_LAYOUT, 250, None);
         SetTimer(hwnd, TIMER_AUTO_UPDATE, AUTO_UPDATE_FIRST_MS, None);
         // Clicking the taskbar brings it in front of the widget: react to that at once, and to any
@@ -301,7 +304,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             menu::show(hwnd);
             LRESULT(0)
         }
+        tray::WM_TRAY => {
+            match tray::click(lparam.0) {
+                Some(tray::Click::Settings) => {
+                    with_app(|app| app.hide_tip());
+                    crate::ui::settings_window::open();
+                }
+                Some(tray::Click::Menu) => menu::show(hwnd),
+                None => {}
+            }
+            LRESULT(0)
+        }
+        // Explorer restarted: its notification area starts empty.
+        m if m == tray::taskbar_created() => {
+            if with_app(|app| app.settings.tray_icon).unwrap_or(false) {
+                tray::add(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            tray::remove(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -351,13 +373,15 @@ impl App {
         }
     }
 
-    /// The last minute as a graph, for the status dot, which shows no numbers of its own.
+    /// The wires now and, unless turned off, the last minute as a graph, for the status dot, which
+    /// shows no numbers of its own.
     fn graph(&self) -> Option<crate::ui::tooltip::Graph> {
         (self.settings.style == Style::Dot && self.state.frame.is_some()).then(|| crate::ui::tooltip::Graph {
             history: self.history.iter().copied().collect(),
             color: bar_color(self.settings.color, false, true, self.theme, RED),
             imbalance: self.state.imbalance,
             sep: self.separator.clone(),
+            chart: self.settings.dot_graph,
         })
     }
 
@@ -472,6 +496,13 @@ impl App {
 
     pub fn change(&mut self, settings: Settings) {
         let resized = settings.style != self.settings.style;
+        if settings.tray_icon != self.settings.tray_icon {
+            if settings.tray_icon {
+                tray::add(self.hwnd);
+            } else {
+                tray::remove(self.hwnd);
+            }
+        }
         if settings.blur != self.settings.blur {
             // A blurred box is another kind of window.
             self.hide_tip();

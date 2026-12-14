@@ -16,6 +16,17 @@ pub struct Graph {
     pub imbalance: bool,
     /// The decimal separator, for the values under the bars.
     pub sep: String,
+    /// The last minute as lines under the bars; without it only the bars show.
+    pub chart: bool,
+}
+
+/// How tall the bars and the chart under them are; `spacing` is the room between the two.
+fn graph_block(graph: Option<&Graph>, gap: f32, bars_block: f32, spacing: f32, line_h: f32, chart_h: f32) -> f32 {
+    match graph {
+        Some(g) if g.chart => gap + bars_block + line_h + chart_h,
+        Some(_) => gap + bars_block - spacing,
+        None => 0.0,
+    }
 }
 
 unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -138,8 +149,9 @@ impl Tip {
         let gap = if lines.is_empty() { 0.0 } else { px(8.0, scale) as f32 };
         // Above the graph: a bar per wire, its value underneath.
         let bars_h = px(40.0, scale) as f32;
-        let bars_block = bars_h + px(4.0, scale) as f32 + line_h + px(10.0, scale) as f32;
-        let graph_block = if graph.is_some() { gap + bars_block + line_h + graph_h } else { 0.0 };
+        let spacing = px(10.0, scale) as f32;
+        let bars_block = bars_h + px(4.0, scale) as f32 + line_h + spacing;
+        let graph_block = graph_block(graph, gap, bars_block, spacing, line_h, graph_h);
         let content_w = if graph.is_some() { graph_w } else { text_w };
         let box_w = (content_w + 2.0 * pad_x).ceil() as i32;
         let box_h = (line_h * lines.len() as f32 + graph_block + 2.0 * pad_y).ceil() as i32;
@@ -193,31 +205,34 @@ impl Tip {
                     self.canvas.text(&label, TEXT_FONT, 400, font, gx + slot * i as f32, bars_y + bars_h + px(4.0, scale) as f32, slot, line_h, Align::Center, color(ink, 0.8));
                 }
             }
-            let cap_y = bars_y + bars_block;
-            let faint = color(ink, 0.45);
-            self.canvas.text(crate::lang::t().graph_caption, TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Left, faint);
-            self.canvas.text(&format!("{} A", top), TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Right, faint);
-            let gy = cap_y + line_h;
-            // Grid: the bottom (0 A) and halfway.
-            self.canvas.fill_round_rect(gx, gy + graph_h - 1.0, graph_w, 1.0, 0.0, color(ink, 0.18));
-            self.canvas.fill_round_rect(gx, gy + (graph_h / 2.0).round(), graph_w, 1.0, 0.0, color(ink, 0.08));
-            let wires = graph_lines(&g.history, graph_w, graph_h - 1.0, top);
-            // The wire with the most current now stands out; the others stay in the background.
-            let newest = g.history.iter().rev().flatten().next();
-            let hi = newest.map(|r| (0..6).fold(0, |b, i| if r[i] > r[b] { i } else { b }));
-            let line_w = px(1.0, scale).max(1) as f32;
-            for (i, runs) in wires.iter().enumerate() {
-                if Some(i) == hi {
-                    continue;
+            // The last minute, unless it is turned off.
+            if g.chart {
+                let cap_y = bars_y + bars_block;
+                let faint = color(ink, 0.45);
+                self.canvas.text(crate::lang::t().graph_caption, TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Left, faint);
+                self.canvas.text(&format!("{} A", top), TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Right, faint);
+                let gy = cap_y + line_h;
+                // Grid: the bottom (0 A) and halfway.
+                self.canvas.fill_round_rect(gx, gy + graph_h - 1.0, graph_w, 1.0, 0.0, color(ink, 0.18));
+                self.canvas.fill_round_rect(gx, gy + (graph_h / 2.0).round(), graph_w, 1.0, 0.0, color(ink, 0.08));
+                let wires = graph_lines(&g.history, graph_w, graph_h - 1.0, top);
+                // The wire with the most current now stands out; the others stay in the background.
+                let newest = g.history.iter().rev().flatten().next();
+                let hi = newest.map(|r| (0..6).fold(0, |b, i| if r[i] > r[b] { i } else { b }));
+                let line_w = px(1.0, scale).max(1) as f32;
+                for (i, runs) in wires.iter().enumerate() {
+                    if Some(i) == hi {
+                        continue;
+                    }
+                    for run in runs {
+                        self.canvas.polyline(run, gx, gy, color(ink, 0.35), line_w);
+                    }
                 }
-                for run in runs {
-                    self.canvas.polyline(run, gx, gy, color(ink, 0.35), line_w);
-                }
-            }
-            if let Some(i) = hi {
-                let c = if g.imbalance { self.warning } else { g.color };
-                for run in &wires[i] {
-                    self.canvas.polyline(run, gx, gy, color(c, 1.0), line_w * 1.5);
+                if let Some(i) = hi {
+                    let c = if g.imbalance { self.warning } else { g.color };
+                    for run in &wires[i] {
+                        self.canvas.polyline(run, gx, gy, color(c, 1.0), line_w * 1.5);
+                    }
                 }
             }
         }
@@ -239,5 +254,22 @@ impl Tip {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, false);
             let _ = windows::Win32::Graphics::Gdi::UpdateWindow(self.hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(chart: bool) -> Graph {
+        Graph { history: vec![Some([1.0; 6])], color: Rgb(0, 120, 212), imbalance: false, sep: ",".into(), chart }
+    }
+
+    #[test]
+    fn without_the_chart_the_bars_stay() {
+        // gap 8, bars 60 of which 10 space under them, a line 16, the chart 48
+        assert_eq!(graph_block(Some(&graph(true)), 8.0, 60.0, 10.0, 16.0, 48.0), 8.0 + 60.0 + 16.0 + 48.0);
+        assert_eq!(graph_block(Some(&graph(false)), 8.0, 60.0, 10.0, 16.0, 48.0), 8.0 + 60.0 - 10.0);
+        assert_eq!(graph_block(None, 8.0, 60.0, 10.0, 16.0, 48.0), 0.0);
     }
 }

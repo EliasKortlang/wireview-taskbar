@@ -36,11 +36,15 @@ pub struct Settings {
     pub blur: bool,
     /// How much of the hover box's own color lies over the blur, in percent.
     pub blur_opacity: u8,
+    /// An icon in the taskbar's notification area, which Windows puts under "Show hidden icons".
+    pub tray_icon: bool,
+    /// The last minute as a graph in the status dot's hover box.
+    pub dot_graph: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70 }
+        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70, tray_icon: true, dot_graph: true }
     }
 }
 
@@ -108,6 +112,8 @@ impl Settings {
         }
         s.auto_update = flag(json, "AutoUpdate");
         s.notify = flag(json, "AlarmNotification");
+        s.tray_icon = flag(json, "TrayIcon");
+        s.dot_graph = flag(json, "DotGraph");
         s
     }
 
@@ -119,7 +125,7 @@ impl Settings {
     pub fn to_json(self) -> String {
         let custom = if let BarColor::Custom(c) = self.color { c } else { self.custom };
         format!(
-            "{{\n  \"Color\": \"{}\",\n  \"CustomColor\": \"{}\",\n  \"WarningColor\": \"{}\",\n  \"CustomWarningColor\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {},\n  \"SecondLine\": \"{}\",\n  \"Language\": \"{}\",\n  \"SettingsWindow\": \"{}x{}\",\n  \"HoverBlur\": {},\n  \"HoverOpacity\": {}\n}}\n",
+            "{{\n  \"Color\": \"{}\",\n  \"CustomColor\": \"{}\",\n  \"WarningColor\": \"{}\",\n  \"CustomWarningColor\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {},\n  \"SecondLine\": \"{}\",\n  \"Language\": \"{}\",\n  \"SettingsWindow\": \"{}x{}\",\n  \"HoverBlur\": {},\n  \"HoverOpacity\": {},\n  \"TrayIcon\": {},\n  \"DotGraph\": {}\n}}\n",
             self.color.name(),
             hex(custom),
             if self.warning.is_some() { "Custom" } else { "Red" },
@@ -135,7 +141,9 @@ impl Settings {
             self.window.0,
             self.window.1,
             self.blur,
-            self.blur_opacity
+            self.blur_opacity,
+            self.tray_icon,
+            self.dot_graph
         )
     }
 
@@ -296,6 +304,24 @@ mod tests {
     }
 
     #[test]
+    fn dot_graph_shows_unless_turned_off() {
+        assert!(Settings::default().dot_graph);
+        assert!(Settings::parse("{}").dot_graph); // an old file
+        let off = Settings { dot_graph: false, ..Settings::default() };
+        assert!(off.to_json().contains("\"DotGraph\": false"));
+        assert!(!Settings::parse(&off.to_json()).dot_graph);
+    }
+
+    #[test]
+    fn tray_icon_is_on_unless_turned_off() {
+        assert!(Settings::default().tray_icon);
+        assert!(Settings::parse("{}").tray_icon); // an old file, from before the icon
+        let off = Settings { tray_icon: false, ..Settings::default() };
+        assert!(off.to_json().contains("\"TrayIcon\": false"));
+        assert!(!Settings::parse(&off.to_json()).tray_icon);
+    }
+
+    #[test]
     fn blurred_hover_box_is_off_until_turned_on() {
         assert!(!Settings::default().blur);
         assert_eq!(Settings::default().blur_opacity, 70);
@@ -310,7 +336,7 @@ mod tests {
 
     #[test]
     fn defaults() {
-        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70 });
+        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70, tray_icon: true, dot_graph: true });
     }
 
     #[test]
