@@ -10,6 +10,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/EliasKortlang/wireview-taskbar/releases/latest"><img src="https://img.shields.io/github/v/release/EliasKortlang/wireview-taskbar?label=download" alt="Latest release"></a>
+  <a href="https://github.com/EliasKortlang/wireview-taskbar/actions/workflows/build.yml"><img src="https://github.com/EliasKortlang/wireview-taskbar/actions/workflows/build.yml/badge.svg?branch=develop" alt="Build"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Windows-11-0078D4" alt="Windows 11">
+</p>
+
+<p align="center">
   <img src="docs/images/styles.png" alt="The six widget styles on the taskbar">
 </p>
 
@@ -77,3 +84,8 @@ Work happens on `develop`; `main` only gets what is released.
 
 GitHub then builds `WireViewTaskbar-Setup.exe` and publishes it as the release. Installed copies
 update themselves from it.
+
+## License
+
+[MIT](LICENSE). WireView Taskbar is an independent project, not made or endorsed by Thermal Grizzly.
+WireView is a trademark of Thermal Grizzly.
