@@ -1,4 +1,4 @@
-//! The imbalance alarm as a Windows notification: marked important, so it gets through
+//! The imbalance alarm as a Windows notification: sent as an alarm, so it gets through
 //! Do Not Disturb, which Windows turns on by itself while a game runs.
 
 use crate::device::Frame;
@@ -52,11 +52,14 @@ pub fn message(frame: &Frame, sep: &str) -> (String, String) {
     (t.alarm_title.into(), text)
 }
 
-/// The notification as Windows' toast XML.
+/// The notification as Windows' toast XML: an alarm, the only kind Do Not Disturb lets through by
+/// itself. It stays on screen until it is closed with Windows' own button, and sounds once.
 pub fn toast_xml(title: &str, text: &str) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
     format!(
-        "<toast scenario=\"urgent\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        "<toast scenario=\"alarm\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>\
+         <audio src=\"ms-winsoundevent:Notification.Reminder\" loop=\"false\"/>\
+         <actions><action activationType=\"system\" arguments=\"dismiss\" content=\"\"/></actions></toast>",
         esc(title),
         esc(text)
     )
@@ -131,9 +134,14 @@ mod tests {
     }
 
     #[test]
-    fn toast_is_important_and_escaped() {
+    fn toast_is_an_alarm_that_gets_through_do_not_disturb() {
         let xml = toast_xml("A & B", "<1>");
-        assert!(xml.starts_with("<toast scenario=\"urgent\""));
+        // Do Not Disturb only lets alarms through; "urgent" needs a permission Windows doesn't give by default.
+        assert!(xml.starts_with("<toast scenario=\"alarm\""));
+        // An alarm needs a button, else Windows shows it as an ordinary notification.
+        assert!(xml.contains("<action activationType=\"system\" arguments=\"dismiss\" content=\"\"/>"));
+        // One sound, not the alarm clock's endless loop.
+        assert!(xml.contains("loop=\"false\""));
         assert!(xml.contains("<text>A &amp; B</text>"));
         assert!(xml.contains("<text>&lt;1&gt;</text>"));
     }
