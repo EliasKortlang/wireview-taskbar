@@ -27,15 +27,27 @@ pub struct Item {
     /// A Segoe Fluent Icons glyph.
     pub icon: Option<&'static str>,
     pub action: Action,
+    /// The current choice in a list, marked like Windows 11's drop-down lists.
+    pub selected: bool,
 }
 
 impl Item {
     pub fn command(label: &str, icon: &'static str, id: u32) -> Item {
-        Item { label: label.into(), icon: Some(icon), action: Action::Command(id) }
+        Item { label: label.into(), icon: Some(icon), action: Action::Command(id), selected: false }
+    }
+    pub fn choice(label: &str, id: u32, selected: bool) -> Item {
+        Item { label: label.into(), icon: None, action: Action::Command(id), selected }
     }
     pub fn separator() -> Item {
-        Item { label: String::new(), icon: None, action: Action::Separator }
+        Item { label: String::new(), icon: None, action: Action::Separator, selected: false }
     }
+}
+
+/// Where a menu opens: centred above the mouse (the widget's menu), or under a drop-down button.
+#[derive(Clone, Copy)]
+pub enum Place {
+    Cursor(POINT),
+    Below(Rect),
 }
 
 // Windows 11 flyout geometry in logical pixels, measured on the system's own menus (clock, jump lists).
@@ -85,6 +97,7 @@ struct Menu {
     hover: Option<usize>,
     scale: f32,
     dark: bool,
+    accent: Rgb,
 }
 
 pub fn register() {
@@ -152,9 +165,19 @@ pub fn track(owner: HWND, items: Vec<Item>, scale: f32, dark: bool) -> Option<u3
     unsafe {
         let _ = GetCursorPos(&mut cursor);
     }
+    run(owner, items, scale, dark, crate::model::BLUE, Place::Cursor(cursor))
+}
+
+/// A drop-down list under `button` (on screen), starting on the selected item. Returns the chosen id.
+pub fn track_list(owner: HWND, items: Vec<Item>, scale: f32, dark: bool, accent: Rgb, button: Rect) -> Option<u32> {
+    run(owner, items, scale, dark, accent, Place::Below(button))
+}
+
+fn run(owner: HWND, items: Vec<Item>, scale: f32, dark: bool, accent: Rgb, place: Place) -> Option<u32> {
     let screen = win::monitor_rect(win::monitor_of(owner), false)?;
     let work = win::monitor_rect(win::monitor_of(owner), true).unwrap_or(screen);
-    let mut menu = Menu::new(items, scale, dark, cursor, screen, work)?;
+    let mut menu = Menu::new(items, scale, dark, place, screen, work)?;
+    menu.accent = accent;
     menu.show(owner)?;
     let root = menu.hwnd;
     unsafe {
@@ -264,19 +287,38 @@ impl Menu {
         Self::icon_left(scale) + Self::u(scale, ICON) + Self::u(scale, ICON_GAP)
     }
 
-    /// Lays the menu out: centred on the mouse, just above the taskbar, kept on the screen.
-    fn new(items: Vec<Item>, scale: f32, dark: bool, cursor: POINT, screen: Rect, work: Rect) -> Option<Menu> {
+    /// A list without icons has no icon column.
+    fn text_left_for(scale: f32, items: &[Item]) -> f32 {
+        if items.iter().any(|i| i.icon.is_some()) { Self::text_left(scale) } else { Self::icon_left(scale) }
+    }
+
+    /// Lays the menu out: centred on the mouse just above the taskbar, or under (or else above) a
+    /// drop-down button; always kept on the screen.
+    fn new(items: Vec<Item>, scale: f32, dark: bool, place: Place, screen: Rect, work: Rect) -> Option<Menu> {
         let mut canvas = Canvas::new().ok()?;
         let u = |v: f32| Self::u(scale, v);
         let text_w = items.iter().map(|i| canvas.measure(&i.label, TEXT_FONT, 400, FONT * scale).0).fold(0.0, f32::max);
         let right = u(SIDE) + u(INSET) + u(BORDER) + u(END_GAP);
-        let box_w = (Self::text_left(scale) + text_w + right).max(u(MIN_WIDTH)).ceil() as i32;
+        let mut box_w = (Self::text_left_for(scale, &items) + text_w + right).max(u(MIN_WIDTH)).ceil() as i32;
         let rows: f32 = items.iter().map(|i| Self::row_height(scale, i)).sum();
         let box_h = (Self::pad_top(scale) + rows + Self::pad_bottom(scale)) as i32;
         let margin = px(SCREEN_GAP, scale);
-        let x = (cursor.x - box_w / 2).min(screen.right - margin - box_w).max(screen.left + margin);
-        let y = (cursor.y.min(work.bottom) - margin - box_h).min(work.bottom - margin - box_h).max(screen.top + margin);
-        Some(Menu { items, hwnd: HWND::default(), canvas, rect: Rect { left: x, top: y, right: x + box_w, bottom: y + box_h }, hover: None, scale, dark })
+        let (x, y) = match place {
+            Place::Cursor(cursor) => (
+                cursor.x - box_w / 2,
+                (cursor.y.min(work.bottom) - margin - box_h).min(work.bottom - margin - box_h),
+            ),
+            Place::Below(button) => {
+                box_w = box_w.max(button.width());
+                let gap = px(4.0, scale);
+                let below = button.bottom + gap;
+                (button.left, if below + box_h <= work.bottom { below } else { button.top - gap - box_h })
+            }
+        };
+        let x = x.min(screen.right - margin - box_w).max(screen.left + margin);
+        let y = y.max(screen.top + margin);
+        let hover = items.iter().position(|i| i.selected);
+        Some(Menu { items, hwnd: HWND::default(), canvas, rect: Rect { left: x, top: y, right: x + box_w, bottom: y + box_h }, hover, scale, dark, accent: crate::model::BLUE })
     }
 
     fn show(&mut self, owner: HWND) -> Option<()> {
@@ -375,7 +417,7 @@ impl Menu {
         let u = |v: f32| Self::u(s, v);
         let tops = self.row_offsets();
         let (w, h) = (self.rect.width(), self.rect.height());
-        let (icon_left, text_left) = (Self::icon_left(s), Self::text_left(s));
+        let (icon_left, text_left) = (Self::icon_left(s), Self::text_left_for(s, &self.items));
         let canvas = &mut self.canvas;
         if canvas.begin(w, h, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }).is_err() {
             return;
@@ -388,9 +430,14 @@ impl Menu {
                 canvas.fill_round_rect(0.0, (top + row_h / 2.0).floor(), bw, 1.0, 0.0, c.separator);
                 continue;
             }
-            if self.hover == Some(i) {
-                let (inset, inset_v) = (u(INSET), u(HIGHLIGHT_INSET_V));
+            let (inset, inset_v) = (u(INSET), u(HIGHLIGHT_INSET_V));
+            if self.hover == Some(i) || item.selected {
                 canvas.fill_round_rect(inset, top + inset_v, bw - 2.0 * inset, row_h - 2.0 * inset_v, u(HIGHLIGHT_RADIUS), c.hover);
+            }
+            if item.selected {
+                // The accent pill at the left of the chosen item.
+                let pill_h = u(16.0);
+                canvas.fill_round_rect(inset, top + ((row_h - pill_h) / 2.0).round(), u(3.0), pill_h, u(1.5), color(self.accent, 1.0));
             }
             if let Some(glyph) = item.icon {
                 let size = u(ICON);
@@ -425,7 +472,29 @@ mod tests {
     const WORK: Rect = Rect { left: 0, top: 0, right: 2560, bottom: 1380 };
 
     fn at(x: i32, y: i32, scale: f32) -> Menu {
-        Menu::new(sample(), scale, true, POINT { x, y }, SCREEN, WORK).unwrap()
+        Menu::new(sample(), scale, true, Place::Cursor(POINT { x, y }), SCREEN, WORK).unwrap()
+    }
+
+    fn list() -> Vec<Item> {
+        vec![Item::choice("English", 1, false), Item::choice("Nederlands", 2, true), Item::choice("Deutsch", 3, false)]
+    }
+
+    #[test]
+    fn a_list_opens_under_its_button_at_least_as_wide() {
+        let button = Rect { left: 1000, top: 300, right: 1300, bottom: 340 };
+        let m = Menu::new(list(), 1.0, true, Place::Below(button), SCREEN, WORK).unwrap();
+        assert_eq!(m.rect.left, 1000);
+        assert_eq!(m.rect.top, 344);
+        assert!(m.rect.width() >= 300);
+        assert_eq!(m.hover, Some(1)); // starts on the chosen item
+        assert_eq!(Menu::text_left_for(1.0, &m.items), Menu::icon_left(1.0)); // no icons: no icon column
+    }
+
+    #[test]
+    fn a_list_near_the_bottom_opens_above_its_button() {
+        let button = Rect { left: 1000, top: 1330, right: 1300, bottom: 1370 };
+        let m = Menu::new(list(), 1.0, true, Place::Below(button), SCREEN, WORK).unwrap();
+        assert_eq!(m.rect.bottom, 1326);
     }
 
     #[test]

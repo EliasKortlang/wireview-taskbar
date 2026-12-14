@@ -32,7 +32,9 @@ pub struct Canvas {
     old: HGDIOBJ,
     bits: *mut u8,
     size: (i32, i32),
-    formats: HashMap<(String, i32, u32, Align), IDWriteTextFormat>,
+    /// By family, weight, size, alignment and language (which picks the right glyphs for Chinese,
+    /// Japanese and Korean).
+    formats: HashMap<(String, i32, u32, Align, &'static str), IDWriteTextFormat>,
 }
 
 impl Drop for Canvas {
@@ -184,7 +186,8 @@ impl Canvas {
     }
 
     fn format(&mut self, family: &str, weight: i32, size: f32, align: Align) -> Result<IDWriteTextFormat> {
-        let key = (family.to_string(), weight, size.to_bits(), align);
+        let locale = crate::lang::current().code();
+        let key = (family.to_string(), weight, size.to_bits(), align, locale);
         if let Some(f) = self.formats.get(&key) {
             return Ok(f.clone());
         }
@@ -196,7 +199,7 @@ impl Canvas {
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
-                &HSTRING::from("en-us"),
+                &HSTRING::from(locale),
             )?;
             f.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,

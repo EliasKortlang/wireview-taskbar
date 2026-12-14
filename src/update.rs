@@ -66,7 +66,7 @@ pub fn check() -> Check {
         Ok(body) => match parse_release(&String::from_utf8_lossy(&body)) {
             Some(r) if r.version > current_version() => Check::Newer(r),
             Some(_) => Check::UpToDate,
-            None => Check::Failed("the newest release has no setup file".into()),
+            None => Check::Failed(crate::lang::t().err_no_setup.into()),
         },
         Err(e) => Check::Failed(e),
     }
@@ -77,7 +77,7 @@ pub fn check() -> Check {
 pub fn install(release: &Release) -> Result<(), String> {
     let data = get(&release.setup_url, 50 << 20)?;
     if data.len() < 100_000 || &data[..2] != b"MZ" {
-        return Err("the download is not a program".into());
+        return Err(crate::lang::t().err_not_program.into());
     }
     let path = std::env::temp_dir().join(ASSET);
     std::fs::write(&path, &data).map_err(|e| e.to_string())?;
@@ -92,20 +92,20 @@ fn get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     unsafe {
         let session = Handle(WinHttpOpen(w!("WireViewTaskbar"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
         if session.0.is_null() {
-            return Err("no internet access".into());
+            return Err(crate::lang::t().err_no_internet.into());
         }
         let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
         let connection = Handle(WinHttpConnect(session.0, &HSTRING::from(host), INTERNET_DEFAULT_HTTPS_PORT, 0));
         if connection.0.is_null() {
-            return Err("can't reach GitHub".into());
+            return Err(crate::lang::t().err_cant_reach.into());
         }
         let request = Handle(WinHttpOpenRequest(connection.0, w!("GET"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE));
         if request.0.is_null() {
-            return Err("can't reach GitHub".into());
+            return Err(crate::lang::t().err_cant_reach.into());
         }
         let headers: Vec<u16> = "Accept: application/vnd.github+json, application/octet-stream\r\n".encode_utf16().collect();
-        WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0).map_err(|_| "no connection to GitHub".to_string())?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|_| "no answer from GitHub".to_string())?;
+        WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0).map_err(|_| crate::lang::t().err_no_connection.to_string())?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|_| crate::lang::t().err_no_answer.to_string())?;
         let mut status = 0u32;
         let mut size = 4u32;
         let _ = WinHttpQueryHeaders(
@@ -118,24 +118,24 @@ fn get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
         );
         match status {
             200 => {}
-            404 => return Err("no public release found".into()),
-            403 | 429 => return Err("GitHub is busy, try again later".into()),
-            s => return Err(format!("GitHub answered {s}")),
+            404 => return Err(crate::lang::t().err_no_release.into()),
+            403 | 429 => return Err(crate::lang::t().github_busy.into()),
+            s => return Err(crate::lang::fill(crate::lang::t().github_answered, &[&s.to_string()])),
         }
         let mut body = Vec::new();
         loop {
             let mut available = 0u32;
-            WinHttpQueryDataAvailable(request.0, &mut available).map_err(|_| "the download broke off".to_string())?;
+            WinHttpQueryDataAvailable(request.0, &mut available).map_err(|_| crate::lang::t().err_broke_off.to_string())?;
             if available == 0 {
                 break;
             }
             let start = body.len();
             body.resize(start + available as usize, 0);
             let mut read = 0u32;
-            WinHttpReadData(request.0, body[start..].as_mut_ptr() as *mut _, available, &mut read).map_err(|_| "the download broke off".to_string())?;
+            WinHttpReadData(request.0, body[start..].as_mut_ptr() as *mut _, available, &mut read).map_err(|_| crate::lang::t().err_broke_off.to_string())?;
             body.truncate(start + read as usize);
             if body.len() > limit {
-                return Err("the download is too large".into());
+                return Err(crate::lang::t().err_too_large.into());
             }
         }
         Ok(body)

@@ -3,6 +3,7 @@
 mod alarm;
 mod device;
 mod install;
+mod lang;
 mod menu;
 mod model;
 mod popup;

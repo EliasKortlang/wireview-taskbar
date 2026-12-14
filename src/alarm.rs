@@ -44,14 +44,12 @@ pub fn message(frame: &Frame, sep: &str) -> (String, String) {
     let a = &frame.current_a;
     let by = |pick: fn(f64, f64) -> bool| (0..6).fold(0, |best, i| if pick(a[i], a[best]) { i } else { best });
     let (hi, lo) = (by(|x, y| x > y), by(|x, y| x < y));
-    let text = format!(
-        "Wire {} carries {} A, wire {} only {} A. Check that the connector is pushed in fully at both ends.",
-        hi + 1,
-        number(a[hi], 1, sep),
-        lo + 1,
-        number(a[lo], 1, sep)
+    let t = crate::lang::t();
+    let text = crate::lang::fill(
+        t.alarm_text,
+        &[&(hi + 1).to_string(), &number(a[hi], 1, sep), &(lo + 1).to_string(), &number(a[lo], 1, sep)],
     );
-    ("Current imbalance on the GPU power cable".into(), text)
+    (t.alarm_title.into(), text)
 }
 
 /// The notification as Windows' toast XML.

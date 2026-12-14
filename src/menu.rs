@@ -16,11 +16,12 @@ const GLYPH_EXIT: &str = "\u{E8BB}";
 
 /// Short, like other apps' tray menus: everything else is in the settings window.
 fn items() -> Vec<Item> {
+    let t = crate::lang::t();
     vec![
-        Item::command("Settings", GLYPH_SETTINGS, ID_SETTINGS),
-        Item::command("Check for updates", GLYPH_UPDATE, ID_CHECK_UPDATES),
+        Item::command(t.menu_settings, GLYPH_SETTINGS, ID_SETTINGS),
+        Item::command(t.menu_check_updates, GLYPH_UPDATE, ID_CHECK_UPDATES),
         Item::separator(),
-        Item::command("Exit", GLYPH_EXIT, ID_EXIT),
+        Item::command(t.menu_exit, GLYPH_EXIT, ID_EXIT),
     ]
 }
 

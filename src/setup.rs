@@ -7,7 +7,7 @@ use crate::render::{color, Align, Canvas, ICON_FONT, TEXT_FONT};
 use crate::win;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use windows::core::{w, PWSTR};
+use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::*;
@@ -66,6 +66,8 @@ struct Dialog {
     /// Where the check box and buttons are, in client pixels: (hit, left, top, right, bottom).
     targets: Vec<(Hit, f32, f32, f32, f32)>,
     height: i32,
+    /// Logical width: wider when a language's button or check box text needs it.
+    width: f32,
 }
 
 thread_local! {
@@ -82,6 +84,7 @@ fn installed_exe() -> Option<PathBuf> {
 
 /// `silent`: an automatic update, started by the widget itself: no dialog.
 pub fn run(silent: bool) {
+    crate::lang::set(crate::settings::Settings::load().language);
     let updating = installed_exe().is_some_and(|p| p.exists());
     // A first install starts with Windows; an update keeps what was chosen.
     let autostart = !updating || crate::serial::read_string(HKEY_CURRENT_USER_RUN.0, HKEY_CURRENT_USER_RUN.1, "WireViewTaskbar").is_some();
@@ -108,7 +111,7 @@ pub fn run(silent: bool) {
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("WireViewTaskbarSetup"),
-            w!("WireView Taskbar Setup"),
+            &HSTRING::from(crate::lang::t().setup_window),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -137,6 +140,7 @@ pub fn run(silent: bool) {
                 tracking: false,
                 targets: Vec::new(),
                 height: 0,
+                width: WIDTH,
             })
         });
         with(|d| {
@@ -291,14 +295,15 @@ fn act(hit: Hit) {
 
 /// Copies this exe into place and starts it. Returns what to show next.
 fn install(autostart: bool) -> Screen {
+    let t = crate::lang::t();
     let fail = |title: &str, e: &dyn std::fmt::Display| Screen::Finished { title: title.into(), text: e.to_string() };
     let (Ok(me), Some(dir), Some(target)) = (std::env::current_exe(), install::install_dir(), installed_exe()) else {
-        return fail("Setup could not find where to install", &"%LOCALAPPDATA% is not set.");
+        return fail(t.setup_fail_where, &t.setup_no_appdata);
     };
     let updating = target.exists();
     install::close_running_widget();
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        return fail("Setup could not install WireView Taskbar", &e);
+        return fail(t.setup_fail_install, &e);
     }
     // The old copy may take a moment to let go of its file.
     let mut copied = Err(std::io::Error::other("not tried"));
@@ -313,7 +318,7 @@ fn install(autostart: bool) -> Screen {
         if target.exists() {
             let _ = std::process::Command::new(&target).spawn(); // keep the old version running
         }
-        return fail("Setup could not install WireView Taskbar", &format!("{e}\n{}", target.display()));
+        return fail(t.setup_fail_install, &format!("{e}\n{}", target.display()));
     }
     let args = if autostart { "--installed --autostart" } else { "--installed" };
     let mut command: Vec<u16> = format!("\"{}\" {args}", target.display()).encode_utf16().chain(std::iter::once(0)).collect();
@@ -322,15 +327,15 @@ fn install(autostart: bool) -> Screen {
     if let Err(e) = unsafe {
         CreateProcessW(None, PWSTR(command.as_mut_ptr()), None, None, false, PROCESS_CREATION_FLAGS(0), None, None, &startup, &mut info)
     } {
-        return fail("WireView Taskbar was installed but didn't start", &e.message());
+        return fail(t.setup_fail_start, &e.message());
     }
     unsafe {
         let _ = CloseHandle(info.hProcess);
         let _ = CloseHandle(info.hThread);
     }
     Screen::Finished {
-        title: if updating { "WireView Taskbar is updated" } else { "WireView Taskbar is installed" }.into(),
-        text: "It's on the taskbar now, just left of the clock. Hover over it to see all values, and right-click it to change how it looks.\n\nTo remove it later: Settings > Apps > Installed apps.".into(),
+        title: if updating { t.setup_updated } else { t.setup_installed }.into(),
+        text: format!("{}\n\n{}", t.setup_done, t.setup_remove),
     }
 }
 
@@ -387,7 +392,7 @@ impl Dialog {
 
     /// Fits the window around the content: centred on the screen, or where Windows asks after a DPI change.
     fn resize(&self, suggested: Option<RECT>) {
-        let (w, h) = (px(WIDTH, self.scale), self.height);
+        let (w, h) = (px(self.width, self.scale), self.height);
         unsafe {
             let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
             let dpi = (self.scale * 96.0).round() as u32;
@@ -418,14 +423,18 @@ impl Dialog {
         let p = palette(self.theme.dark);
         let accent = self.theme.accent;
         let (u, s) = (|v: f32| px(v, self.scale) as f32, self.scale);
-        let w = u(WIDTH);
+        let t = crate::lang::t();
+        // Buttons fit their words; the window fits the check box and both buttons side by side.
+        let words = |c: &mut Canvas, text: &str| c.measure(text, TEXT_FONT, 400, BODY * s).0 / s;
+        let labels = [t.cancel, t.close, if self.updating { t.update } else { t.install }];
+        let button_w = labels.iter().map(|l| words(&mut self.canvas, l) + 32.0).fold(BUTTON_W, f32::max).ceil();
+        let check_w = words(&mut self.canvas, t.start_with_windows);
+        self.width = WIDTH.max((PAD + CHECK + 8.0 + check_w + 24.0 + 2.0 * button_w + BUTTON_GAP + PAD).ceil());
+        let w = u(self.width);
         let (title, paragraphs): (String, Vec<(String, D2D1_COLOR_F)>) = match &self.screen {
             Screen::Ask => (
-                if self.updating { "Update WireView Taskbar" } else { "Install WireView Taskbar" }.into(),
-                vec![
-                    ("Shows the current on each wire of your Thermal Grizzly WireView Pro II on the taskbar, and turns red when the WireView reports a current imbalance.".into(), p.text),
-                    ("Installs for you only. No administrator rights needed.".into(), p.secondary),
-                ],
+                if self.updating { t.setup_update_title } else { t.setup_install_title }.into(),
+                vec![(t.setup_intro.into(), p.text), (t.setup_for_you.into(), p.secondary)],
             ),
             Screen::Finished { title, text } => (title.clone(), text.split("\n\n").enumerate().map(|(i, t)| (t.to_string(), if i == 0 { p.text } else { p.secondary })).collect()),
         };
@@ -466,7 +475,7 @@ impl Dialog {
         let (hover, pressed) = (self.hover, self.pressed);
         let mut button = |c: &mut Canvas, hit: Hit, label: &str, x: f32, primary: bool| {
             let st = state(hit, hover, pressed);
-            let (bw, bh, r) = (u(BUTTON_W), u(BUTTON_H), u(4.0));
+            let (bw, bh, r) = (u(button_w), u(BUTTON_H), u(4.0));
             if primary {
                 let a = [1.0, 0.9, 0.8][st];
                 c.fill_round_rect(x, button_y, bw, bh, r, color(accent, a));
@@ -478,12 +487,12 @@ impl Dialog {
             c.text(label, TEXT_FONT, 400, BODY * s, x, button_y, bw, bh, Align::Center, ink);
             targets.push((hit, x, button_y, x + bw, button_y + bh));
         };
-        let right = w - u(PAD) - u(BUTTON_W);
+        let right = w - u(PAD) - u(button_w);
         match &self.screen {
             Screen::Ask => {
-                button(c, Hit::Secondary, "Cancel", right, false);
-                let label = if self.updating { "Update" } else { "Install" };
-                button(c, Hit::Primary, label, right - u(BUTTON_GAP) - u(BUTTON_W), true);
+                button(c, Hit::Secondary, t.cancel, right, false);
+                let label = if self.updating { t.update } else { t.install };
+                button(c, Hit::Primary, label, right - u(BUTTON_GAP) - u(button_w), true);
                 // "Start with Windows" check box.
                 let (bx, by, size) = (u(PAD), footer_top + ((u(FOOTER) - u(CHECK)) / 2.0).round(), u(CHECK));
                 let st = state(Hit::Check, hover, pressed);
@@ -495,10 +504,11 @@ impl Dialog {
                     c.stroke_round_rect(bx + 0.5, by + 0.5, size - 1.0, size - 1.0, u(4.0), p.check_edge, 1.0);
                 }
                 let label_x = bx + size + u(8.0);
-                c.text("Start with Windows", TEXT_FONT, 400, BODY * s, label_x, by - u(4.0), u(160.0), size + u(8.0), Align::Left, p.text);
-                targets.push((Hit::Check, bx, by - u(6.0), label_x + c.measure("Start with Windows", TEXT_FONT, 400, BODY * s).0, by + size + u(6.0)));
+                let check_w = c.measure(t.start_with_windows, TEXT_FONT, 400, BODY * s).0;
+                c.text(t.start_with_windows, TEXT_FONT, 400, BODY * s, label_x, by - u(4.0), check_w + u(4.0), size + u(8.0), Align::Left, p.text);
+                targets.push((Hit::Check, bx, by - u(6.0), label_x + check_w, by + size + u(6.0)));
             }
-            Screen::Finished { .. } => button(c, Hit::Primary, "Close", right, true),
+            Screen::Finished { .. } => button(c, Hit::Primary, t.close, right, true),
         }
         self.targets = targets;
         if self.canvas.end().is_ok() {

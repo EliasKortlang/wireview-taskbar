@@ -111,11 +111,13 @@ pub fn run(demo_imbalance: bool) {
             return;
         };
         let Ok(canvas) = Canvas::new() else { return };
+        let settings = Settings::load();
+        crate::lang::set(settings.language);
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 hwnd,
                 canvas,
-                settings: Settings::load(),
+                settings,
                 state: ReadingState::default(),
                 demo_imbalance,
                 scale: 1.0,
@@ -307,6 +309,7 @@ impl App {
         let graph = self.graph();
         let lines = self.hover_lines();
         if let Some(tip) = &mut self.tip {
+            tip.warning = self.settings.warning_rgb();
             if tip.visible() {
                 tip.update(&lines, graph.as_ref(), self.scale, self.settings.theme.dark(self.theme.dark));
             }
@@ -326,7 +329,7 @@ impl App {
     fn graph(&self) -> Option<crate::tooltip::Graph> {
         (self.settings.style == Style::Dot && self.state.frame.is_some()).then(|| crate::tooltip::Graph {
             history: self.history.iter().copied().collect(),
-            color: bar_color(self.settings.color, false, true, self.theme),
+            color: bar_color(self.settings.color, false, true, self.theme, RED),
             imbalance: self.state.imbalance,
             sep: self.separator.clone(),
         })
@@ -340,6 +343,7 @@ impl App {
         let lines = self.hover_lines();
         let graph = self.graph();
         if let Some(tip) = &mut self.tip {
+            tip.warning = self.settings.warning_rgb();
             tip.show(&lines, graph.as_ref(), self.scale, bounds, self.settings.theme.dark(self.theme.dark));
         }
     }
@@ -373,7 +377,7 @@ impl App {
         }
         self.checking = true;
         if manual {
-            self.show_message("Checking for updates…");
+            self.show_message(crate::lang::t().checking);
         }
         let target = self.hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -390,20 +394,20 @@ impl App {
         self.checking = false;
         match check {
             Check::UpToDate => {
-                self.update_status = "You're up to date".into();
+                self.update_status = crate::lang::t().up_to_date.into();
                 if manual {
-                    self.show_message("WireView Taskbar is up to date");
+                    self.show_message(crate::lang::t().up_to_date_message);
                 }
             }
             Check::Failed(why) => {
-                self.update_status = format!("Couldn't check for updates: {why}");
+                self.update_status = crate::lang::fill(crate::lang::t().check_failed, &[&why]);
                 if manual {
-                    self.show_message(&format!("Couldn't check for updates: {why}"));
+                    self.show_message(&crate::lang::fill(crate::lang::t().check_failed, &[&why]));
                 }
             }
             Check::Newer(release) => {
-                self.update_status = format!("Updating to {}…", release.tag);
-                self.show_message(&format!("Updating WireView Taskbar to {}…", release.tag));
+                self.update_status = crate::lang::fill(crate::lang::t().updating_to, &[&release.tag]);
+                self.show_message(&crate::lang::fill(crate::lang::t().updating_message, &[&release.tag]));
                 // Downloading takes a moment: off this thread. The new setup closes this widget when it runs.
                 let target = self.hwnd.0 as isize;
                 std::thread::spawn(move || {
@@ -427,6 +431,10 @@ impl App {
 
     pub fn change(&mut self, settings: Settings) {
         let resized = settings.style != self.settings.style;
+        if settings.language != self.settings.language {
+            crate::lang::set(settings.language);
+            self.update_status.clear(); // it was in the old language
+        }
         self.settings = settings;
         self.settings.save();
         if resized {
@@ -546,8 +554,8 @@ pub fn paint(canvas: &mut Canvas, settings: Settings, state: &ReadingState, them
         let frame = state.frame.clone();
         let has_data = frame.is_some();
         let imbalance = state.imbalance;
-        let bar = color(bar_color(settings.color, imbalance, has_data, theme), 1.0);
-        let text = color(text_color(imbalance, has_data, theme), 1.0);
+        let bar = color(bar_color(settings.color, imbalance, has_data, theme, settings.warning_rgb()), 1.0);
+        let text = color(text_color(imbalance, has_data, theme, settings.warning_rgb()), 1.0);
         let sep = sep.to_string();
         let highest = frame.as_ref().map(|f| f.current_a[highest_index(&f.current_a)]);
         let weight = settings.weight.value();

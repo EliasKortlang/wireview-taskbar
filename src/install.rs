@@ -123,7 +123,7 @@ fn create_shortcut(exe: &std::path::Path) -> windows::core::Result<()> {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(exe.as_os_str()))?;
         link.SetIconLocation(&HSTRING::from(exe.as_os_str()), 0)?;
-        link.SetDescription(w!("Shows the per-wire current of a WireView Pro II on the taskbar"))?;
+        link.SetDescription(&HSTRING::from(crate::lang::t().shortcut))?;
         if let Some(dir) = exe.parent() {
             link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
         }

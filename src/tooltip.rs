@@ -40,6 +40,8 @@ pub struct Tip {
     canvas: Canvas,
     shown: bool,
     anchor: Option<(Rect, i32)>,
+    /// The alarm's color, red unless chosen otherwise.
+    pub warning: Rgb,
 }
 
 impl Tip {
@@ -61,7 +63,7 @@ impl Tip {
             )
             .ok()?
         };
-        Some(Tip { hwnd, canvas: Canvas::new().ok()?, shown: false, anchor: None })
+        Some(Tip { hwnd, canvas: Canvas::new().ok()?, shown: false, anchor: None, warning: RED })
     }
 
     pub fn visible(&self) -> bool {
@@ -154,14 +156,14 @@ impl Tip {
         self.canvas.fill_round_rect(sx, sy, box_w as f32, box_h as f32, radius, color(background, 1.0));
         self.canvas.stroke_round_rect(sx + 0.5, sy + 0.5, box_w as f32 - 1.0, box_h as f32 - 1.0, radius, color(border, 1.0), 1.0);
         for (i, line) in lines.iter().enumerate() {
-            let c = if i == 0 && line.starts_with("Current imbalance") { RED } else { ink };
+            let c = if i == 0 && line == crate::lang::t().hover_imbalance { self.warning } else { ink };
             let y = sy + pad_y + i as f32 * line_h;
             self.canvas.text(line, TEXT_FONT, 400, font, sx + pad_x, y, text_w + 1.0, line_h, Align::Left, color(c, 1.0));
         }
         if let Some(g) = graph {
             let gx = sx + pad_x;
             let top = graph_top(&g.history);
-            let bar_color = color(if g.imbalance { RED } else { g.color }, 1.0);
+            let bar_color = color(if g.imbalance { self.warning } else { g.color }, 1.0);
             let bars_y = sy + pad_y + lines.len() as f32 * line_h + gap;
             if let Some(now) = g.history.iter().rev().flatten().next() {
                 let slot = graph_w / 6.0;
@@ -178,7 +180,7 @@ impl Tip {
             }
             let cap_y = bars_y + bars_block;
             let faint = color(ink, 0.45);
-            self.canvas.text("Last minute, per wire", TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Left, faint);
+            self.canvas.text(crate::lang::t().graph_caption, TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Left, faint);
             self.canvas.text(&format!("{} A", top), TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Right, faint);
             let gy = cap_y + line_h;
             // Grid: the bottom (0 A) and halfway.
@@ -198,7 +200,7 @@ impl Tip {
                 }
             }
             if let Some(i) = hi {
-                let c = if g.imbalance { RED } else { g.color };
+                let c = if g.imbalance { self.warning } else { g.color };
                 for run in &wires[i] {
                     self.canvas.polyline(run, gx, gy, color(c, 1.0), line_w * 1.5);
                 }

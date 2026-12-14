@@ -9,6 +9,8 @@ pub enum BarColor {
     White,
     /// The accent color chosen in Windows' settings.
     Accent,
+    /// A color picked in the settings window.
+    Custom(Rgb),
 }
 
 /// Readings kept for the graph in the hover box: one a second, the last minute.
@@ -65,6 +67,79 @@ pub fn display_number(device: &str) -> Option<u8> {
     device.strip_prefix("\\\\.\\DISPLAY")?.parse().ok()
 }
 
+/// The accent colors Windows 11 Settings offers, in its order.
+const WINDOWS_COLORS: [u32; 48] = [
+    0xFFB900, 0xFF8C00, 0xF7630C, 0xCA5010, 0xDA3B01, 0xEF6950, 0xD13438, 0xFF4343, //
+    0xE74856, 0xE81123, 0xEA005E, 0xC30052, 0xE3008C, 0xBF0077, 0xC239B3, 0x9A0089, //
+    0x0078D4, 0x0063B1, 0x8E8CD8, 0x6B69D6, 0x8764B8, 0x744DA9, 0xB146C2, 0x881798, //
+    0x0099BC, 0x2D7D9A, 0x00B7C3, 0x038387, 0x00B294, 0x018574, 0x00CC6A, 0x10893E, //
+    0x7A7574, 0x5D5A58, 0x68768A, 0x515C6B, 0x567C73, 0x486860, 0x498205, 0x107C10, //
+    0x767676, 0x4C4A48, 0x69797E, 0x4A5459, 0x647C64, 0x525E54, 0x847545, 0x7E735F,
+];
+
+/// A color's hue in degrees, or None for a grey (too little saturation to tell).
+fn hue(c: Rgb) -> Option<f32> {
+    let (r, g, b) = (c.0 as f32, c.1 as f32, c.2 as f32);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max == 0.0 || (max - min) / max < 0.2 {
+        return None;
+    }
+    Some(if max == r {
+        (60.0 * (g - b) / (max - min)).rem_euclid(360.0)
+    } else if max == g {
+        60.0 * (b - r) / (max - min) + 120.0
+    } else {
+        60.0 * (r - g) / (max - min) + 240.0
+    })
+}
+
+/// Whether `c` could be mistaken for one of the widget's signals: grey is "no reading", and `other`
+/// is the other signal (the warning color, or the normal color when picking a warning color). A hue
+/// within 15 degrees counts as the same.
+pub fn clashes(c: Rgb, other: Rgb) -> bool {
+    match (hue(c), hue(other)) {
+        (None, _) => true,
+        (Some(a), Some(b)) => {
+            let d = (a - b).abs();
+            d.min(360.0 - d) < 15.0
+        }
+        (Some(_), None) => false,
+    }
+}
+
+/// `wanted`, or when it looks like `other`, the color to pick from that's nearest to it in hue.
+pub fn free_color(wanted: Rgb, other: Rgb) -> Rgb {
+    if !clashes(wanted, other) {
+        return wanted;
+    }
+    let target = hue(wanted).unwrap_or(0.0);
+    let distance = |c: &Rgb| {
+        let d = (hue(*c).unwrap_or(0.0) - target).abs();
+        d.min(360.0 - d)
+    };
+    custom_palette(other).into_iter().min_by(|a, b| distance(a).total_cmp(&distance(b))).unwrap_or(wanted)
+}
+
+/// The colors to pick from: Windows' own, without greys and without those that look like `other`.
+pub fn custom_palette(other: Rgb) -> Vec<Rgb> {
+    WINDOWS_COLORS.iter().map(|&c| Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)).filter(|&c| !clashes(c, other)).collect()
+}
+
+/// The display choices, named as in Windows Settings: each taskbar's display as (its number, its
+/// monitor's name, whether it's the main one). The main display comes first, as 0. Two monitors of
+/// the same model get their numbers; one without a name is called by its number.
+pub fn display_labels(displays: &[(u8, Option<String>, bool)]) -> Vec<(u8, String)> {
+    let t = crate::lang::t();
+    let label = |(n, name, _): &(u8, Option<String>, bool)| match name {
+        Some(name) if displays.iter().filter(|d| d.1.as_ref() == Some(name)).count() > 1 => format!("{name} {n}"),
+        Some(name) => name.clone(),
+        None => crate::lang::fill(t.display_n, &[&n.to_string()]),
+    };
+    let mut list: Vec<(u8, String)> = displays.iter().filter(|d| d.2).map(|d| (0, crate::lang::fill(t.main_display, &[&label(d)]))).collect();
+    list.extend(displays.iter().filter(|d| !d.2).map(|d| (d.0, label(d))));
+    list
+}
+
 /// Which taskbar shows the widget: the one on display `wanted` (0: the main one), or the main one when
 /// that display has no taskbar (unplugged, or Windows shows the taskbar on the main display only).
 /// `taskbars`: each taskbar's display number and whether it's the main taskbar.
@@ -91,6 +166,15 @@ impl ThemeMode {
             ThemeMode::System => "System",
             ThemeMode::Light => "Light",
             ThemeMode::Dark => "Dark",
+        }
+    }
+    /// What the settings call it.
+    pub fn label(self) -> &'static str {
+        let t = crate::lang::t();
+        match self {
+            ThemeMode::System => t.system,
+            ThemeMode::Light => t.light,
+            ThemeMode::Dark => t.dark,
         }
     }
     /// Dark or not, given whether Windows is dark.
@@ -139,15 +223,18 @@ impl BarColor {
             BarColor::Blue => "Blue",
             BarColor::White => "White",
             BarColor::Accent => "Accent",
+            BarColor::Custom(_) => "Custom",
         }
     }
-    /// What the menu calls it.
+    /// What the settings call it.
     pub fn label(self, theme: Theme) -> &'static str {
+        let t = crate::lang::t();
         match self {
-            BarColor::Blue => "Blue",
-            BarColor::White if theme.dark => "White",
-            BarColor::White => "Black",
-            BarColor::Accent => "Accent color",
+            BarColor::Blue => t.blue,
+            BarColor::White if theme.dark => t.white,
+            BarColor::White => t.black,
+            BarColor::Accent => t.accent_color,
+            BarColor::Custom(_) => t.custom,
         }
     }
     /// The color itself (without alarm or missing reading).
@@ -157,6 +244,7 @@ impl BarColor {
             BarColor::White if theme.dark => WHITE,
             BarColor::White => INK,
             BarColor::Accent => theme.accent,
+            BarColor::Custom(c) => c,
         }
     }
 }
@@ -172,13 +260,19 @@ impl Style {
             Style::Dot => "Dot",
         }
     }
-    pub fn menu_name(self) -> &'static str {
+    /// What the settings call it; the two-line style names what its second line shows.
+    pub fn label(self, second: SecondLine) -> String {
+        let lang = crate::lang::current();
+        let t = lang.texts();
         match self {
-            Style::BarsHighest => "Bars + highest wire",
-            Style::Numbers => "Numbers only",
-            Style::Meters => "Stacked meters",
-            Style::BarsHighestPower => "Bars + highest wire + power",
-            Style::Dot => "Status dot only",
+            Style::BarsHighest => t.style_bars.into(),
+            Style::Numbers => t.style_numbers.into(),
+            Style::Meters => t.style_meters.into(),
+            Style::BarsHighestPower => {
+                let name = second.label();
+                crate::lang::fill(t.style_bars_second, &[&if lang.lowercase_inside() { name.to_lowercase() } else { name }])
+            }
+            Style::Dot => t.style_dot.into(),
         }
     }
     /// Size in logical pixels (96 DPI).
@@ -200,6 +294,15 @@ impl TextWeight {
             TextWeight::Regular => "Regular",
             TextWeight::Semibold => "Semibold",
             TextWeight::Bold => "Bold",
+        }
+    }
+    /// What the settings call it.
+    pub fn label(self) -> &'static str {
+        let t = crate::lang::t();
+        match self {
+            TextWeight::Regular => t.regular,
+            TextWeight::Semibold => t.semibold,
+            TextWeight::Bold => t.bold,
         }
     }
     /// DirectWrite font weight.
@@ -226,23 +329,25 @@ pub const WHITE: Rgb = Rgb(255, 255, 255);
 /// Text on a light taskbar, like the clock's.
 pub const INK: Rgb = Rgb(26, 26, 26);
 
-/// Bar color: red on the imbalance alarm, grey without a reading, otherwise the user's choice.
-pub fn bar_color(choice: BarColor, imbalance: bool, has_data: bool, theme: Theme) -> Rgb {
+/// Bar color: the warning color (red, unless chosen otherwise) on the imbalance alarm, grey without a
+/// reading, otherwise the user's choice.
+pub fn bar_color(choice: BarColor, imbalance: bool, has_data: bool, theme: Theme, warning: Rgb) -> Rgb {
     if !has_data {
         GREY
     } else if imbalance {
-        RED
+        warning
     } else {
         choice.rgb(theme)
     }
 }
 
-/// Text color: the clock's (white on dark, black on light), red on the alarm, grey without a reading.
-pub fn text_color(imbalance: bool, has_data: bool, theme: Theme) -> Rgb {
+/// Text color: the clock's (white on dark, black on light), the warning color on the alarm, grey
+/// without a reading.
+pub fn text_color(imbalance: bool, has_data: bool, theme: Theme, warning: Rgb) -> Rgb {
     if !has_data {
         GREY
     } else if imbalance {
-        RED
+        warning
     } else if theme.dark {
         WHITE
     } else {
@@ -303,6 +408,16 @@ impl SecondLine {
             SecondLine::Sensor2 => "Sensor 2",
         }
     }
+    /// What the settings call it.
+    pub fn label(self) -> String {
+        let t = crate::lang::t();
+        match self {
+            SecondLine::Power => t.power.into(),
+            SecondLine::Connector => t.connector.into(),
+            SecondLine::Sensor1 => crate::lang::fill(t.sensor, &["1"]),
+            SecondLine::Sensor2 => crate::lang::fill(t.sensor, &["2"]),
+        }
+    }
 }
 
 /// An external sensor's reading, or None when it isn't plugged in (the WireView then reports -100 °C).
@@ -336,28 +451,30 @@ pub fn short_label(current_a: Option<f64>, sep: &str) -> String {
 pub fn dot_tooltip_lines(frame: Option<&Frame>, imbalance: bool, sep: &str) -> Vec<String> {
     match frame {
         None => tooltip_lines(None, imbalance, sep),
-        Some(_) if imbalance => vec!["Current imbalance: check the power connector".into()],
+        Some(_) if imbalance => vec![crate::lang::t().hover_imbalance.into()],
         Some(_) => Vec::new(),
     }
 }
 
 pub fn tooltip_lines(frame: Option<&Frame>, imbalance: bool, sep: &str) -> Vec<String> {
+    use crate::lang::fill;
+    let t = crate::lang::t();
     let Some(f) = frame else {
-        return vec!["WireView Pro II: not found or port busy".into()];
+        return vec![t.hover_not_found.into()];
     };
     let mut lines = Vec::new();
     if imbalance {
-        lines.push("Current imbalance: check the power connector".into());
+        lines.push(t.hover_imbalance.into());
     }
     for i in 0..6 {
-        lines.push(format!("Wire {}: {} A  {} V", i + 1, number(f.current_a[i], 2, sep), number(f.voltage_v[i], 2, sep)));
+        lines.push(fill(t.hover_wire, &[&(i + 1).to_string(), &number(f.current_a[i], 2, sep), &number(f.voltage_v[i], 2, sep)]));
     }
-    lines.push(format!("Total: {} W", number(f.total_w, 1, sep)));
-    lines.push(format!("Temp in/out: {} / {} °C", number(f.temps_c[0], 1, sep), number(f.temps_c[1], 1, sep)));
+    lines.push(fill(t.hover_total, &[&number(f.total_w, 1, sep)]));
+    lines.push(fill(t.hover_temp, &[&number(f.temps_c[0], 1, sep), &number(f.temps_c[1], 1, sep)]));
     // Unplugged external probes read -100 °C; anything outside this range is not a real probe.
     for (i, &t) in f.temps_c.iter().enumerate().skip(2) {
         if let Some(t) = probe(t) {
-            lines.push(format!("Sensor {}: {} °C", i - 1, number(t, 1, sep)));
+            lines.push(fill(crate::lang::t().hover_sensor, &[&(i - 1).to_string(), &number(t, 1, sep)]));
         }
     }
     lines
@@ -529,15 +646,55 @@ mod tests {
     #[test]
     fn colors() {
         let dark = Theme { dark: true, accent: Rgb(76, 194, 255) };
-        assert_eq!(bar_color(BarColor::Blue, false, true, dark), BLUE);
-        assert_eq!(bar_color(BarColor::White, false, true, dark), WHITE);
-        assert_eq!(bar_color(BarColor::Accent, false, true, dark), Rgb(76, 194, 255));
-        assert_eq!(bar_color(BarColor::White, true, true, dark), RED);
-        assert_eq!(bar_color(BarColor::Accent, true, true, dark), RED);
-        assert_eq!(bar_color(BarColor::Blue, true, false, dark), GREY);
-        assert_eq!(text_color(false, true, dark), WHITE);
-        assert_eq!(text_color(true, true, dark), RED);
-        assert_eq!(text_color(true, false, dark), GREY);
+        assert_eq!(bar_color(BarColor::Blue, false, true, dark, RED), BLUE);
+        assert_eq!(bar_color(BarColor::White, false, true, dark, RED), WHITE);
+        assert_eq!(bar_color(BarColor::Accent, false, true, dark, RED), Rgb(76, 194, 255));
+        assert_eq!(bar_color(BarColor::White, true, true, dark, RED), RED);
+        assert_eq!(bar_color(BarColor::Accent, true, true, dark, RED), RED);
+        assert_eq!(bar_color(BarColor::Blue, true, false, dark, RED), GREY);
+        assert_eq!(text_color(false, true, dark, RED), WHITE);
+        assert_eq!(text_color(true, true, dark, RED), RED);
+        assert_eq!(text_color(true, false, dark, RED), GREY);
+    }
+
+    #[test]
+    fn the_warning_color_takes_the_place_of_red() {
+        let dark = Theme { dark: true, accent: Rgb(76, 194, 255) };
+        let orange = Rgb(0xFF, 0x8C, 0x00);
+        assert_eq!(bar_color(BarColor::Blue, true, true, dark, orange), orange);
+        assert_eq!(text_color(true, true, dark, orange), orange);
+        assert_eq!(bar_color(BarColor::Blue, true, false, dark, orange), GREY); // no reading stays grey
+        assert_eq!(bar_color(BarColor::Blue, false, true, dark, orange), BLUE);
+    }
+
+    #[test]
+    fn a_remembered_color_that_looks_like_the_other_signal_is_swapped_for_a_near_one() {
+        let orange = Rgb(0xFF, 0x8C, 0x00);
+        let blue = Rgb(0x00, 0x78, 0xD4);
+        // Fine as it is.
+        assert_eq!(free_color(orange, blue), orange);
+        // Orange warning while the bars are orange: the nearest color that doesn't look like them.
+        let swapped = free_color(orange, orange);
+        assert!(!clashes(swapped, orange));
+        assert!(custom_palette(orange).contains(&swapped));
+        assert_eq!(swapped, Rgb(0xDA, 0x3B, 0x01)); // the deep orange beside it, not a blue
+    }
+
+    #[test]
+    fn each_palette_leaves_out_the_other_signal() {
+        let orange = Rgb(0xFF, 0x8C, 0x00);
+        let windows_red = Rgb(0xE8, 0x11, 0x23);
+        let windows_blue = Rgb(0x00, 0x78, 0xD4);
+        // With an orange warning, orange isn't offered as the normal color, and red is again.
+        let normal = custom_palette(orange);
+        assert!(!normal.contains(&orange));
+        assert!(normal.contains(&windows_red));
+        // The warning colors leave out the normal blue.
+        let warning = custom_palette(windows_blue);
+        assert!(!warning.contains(&windows_blue));
+        assert!(warning.contains(&windows_red));
+        // A white normal color leaves out only the greys.
+        assert_eq!(custom_palette(WHITE).len(), custom_palette(GREY).len());
     }
 
     #[test]
@@ -550,9 +707,9 @@ mod tests {
     #[test]
     fn light_taskbar_gets_dark_text_like_the_clock() {
         let light = Theme { dark: false, accent: Rgb(0, 95, 184) };
-        assert_eq!(text_color(false, true, light), INK);
-        assert_eq!(bar_color(BarColor::White, false, true, light), INK); // white would vanish
-        assert_eq!(bar_color(BarColor::Accent, false, true, light), Rgb(0, 95, 184));
+        assert_eq!(text_color(false, true, light, RED), INK);
+        assert_eq!(bar_color(BarColor::White, false, true, light, RED), INK); // white would vanish
+        assert_eq!(bar_color(BarColor::Accent, false, true, light, RED), Rgb(0, 95, 184));
         assert_eq!(BarColor::White.label(light), "Black");
         assert_eq!(BarColor::White.label(Theme { dark: true, ..light }), "White");
         assert_eq!(BarColor::Accent.label(light), "Accent color");
@@ -563,7 +720,8 @@ mod tests {
         assert_eq!(Style::Numbers.logical_size(), (76, 40));
         assert_eq!(Style::Meters.logical_size(), (96, 40));
         assert_eq!(Style::BarsHighest.logical_size(), (100, 40));
-        assert_eq!(Style::BarsHighestPower.menu_name(), "Bars + highest wire + power");
+        assert_eq!(Style::BarsHighestPower.label(SecondLine::Power), "Bars + highest wire + power");
+        assert_eq!(Style::BarsHighestPower.label(SecondLine::Sensor1), "Bars + highest wire + sensor 1");
         assert_eq!(Style::Dot.logical_size(), (16, 40)); // the least taskbar space of all
         assert_eq!(TextWeight::MENU_ORDER[0], TextWeight::Semibold);
     }
@@ -685,5 +843,31 @@ mod tests {
             f.extend_from_slice(img);
         }
         std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/res/icon.ico"), f).unwrap();
+    }
+
+    #[test]
+    fn displays_are_listed_by_their_monitor_names() {
+        let named = |n: &str| Some(n.to_string());
+        let list = display_labels(&[(1, named("DELL U2723QE"), true), (2, named("LG ULTRAGEAR"), false)]);
+        assert_eq!(list, vec![(0, "DELL U2723QE (main display)".to_string()), (2, "LG ULTRAGEAR".to_string())]);
+        // Two of the same monitor get their display numbers; a monitor without a name gets its number.
+        let list = display_labels(&[(1, named("DELL P2422H"), true), (3, named("DELL P2422H"), false), (2, None, false)]);
+        assert_eq!(
+            list,
+            vec![(0, "DELL P2422H 1 (main display)".to_string()), (3, "DELL P2422H 3".to_string()), (2, "Display 2".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_custom_palette_leaves_out_alarm_red_and_no_reading_grey() {
+        assert!(clashes(RED, RED));
+        assert!(clashes(GREY, RED));
+        assert!(clashes(Rgb(0xE8, 0x11, 0x23), RED)); // Windows' own red
+        assert!(!clashes(Rgb(0x00, 0x78, 0xD4), RED)); // Windows' blue
+        assert!(!clashes(Rgb(0xDA, 0x3B, 0x01), RED)); // a deep orange is fine
+        let colors = custom_palette(RED);
+        assert_eq!(colors.len(), 35);
+        assert!(colors.iter().all(|&c| !clashes(c, RED)));
+        assert_eq!(colors[0], Rgb(0xFF, 0xB9, 0x00)); // Windows' order
     }
 }

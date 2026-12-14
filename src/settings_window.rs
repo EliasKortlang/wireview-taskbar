@@ -1,7 +1,10 @@
 //! The settings window, laid out like Windows 11 Settings: cards on Mica, in light or dark mode with the
-//! accent color. Every change applies at once; there is no OK button.
+//! accent color. Every change applies at once; there is no OK button. It can be resized; the cards
+//! stretch with it and the page scrolls.
 
+use crate::lang::{fill, Lang};
 use crate::model::*;
+use crate::popup::Item;
 use crate::render::{color, Align, Canvas, ICON_FONT, TEXT_FONT};
 use crate::settings::{autostart_enabled, set_autostart, Settings};
 use crate::setup::palette;
@@ -20,36 +23,60 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 // Layout, logical pixels.
-const WIDTH: f32 = 640.0;
+const WIDTH: f32 = 640.0; // also the narrowest the window gets
+const MIN_HEIGHT: f32 = 360.0;
+const START_HEIGHT: f32 = 680.0;
 const PAD: f32 = 24.0;
 const CARD_PAD: f32 = 16.0;
 const CARD_GAP: f32 = 4.0; // between cards in a group, as in Windows Settings
 const SECTION_GAP: f32 = 28.0;
 const HEADING: f32 = 20.0; // a group's heading line, with 8 px below it
 const CARD_RADIUS: f32 = 4.0;
+const ROW: f32 = 68.0; // a card with a label and a control beside it
+const RADIO_LINE: f32 = 32.0;
+const RADIO_GAP: f32 = 24.0;
 const TILE_W: f32 = 104.0;
 const TILE_H: f32 = 52.0;
 const TILE_GAP: f32 = 8.0;
+const SWATCH: f32 = 32.0;
+const SWATCH_GAP: f32 = 6.0;
 const FONT: f32 = 14.0;
 const SMALL: f32 = 12.0;
 const INFO_FONT: f32 = 13.0;
-const INFO_LABEL: f32 = 92.0; // the color names' column in the info box
+const INFO_LABEL: f32 = 92.0; // the narrowest the color names' column in the info box gets
+const BUTTON_H: f32 = 32.0;
+const COMBO_W: f32 = 200.0;
+/// The first card under the General heading.
+const FIRST_GENERAL: usize = 7;
+
+/// Sent to the window when the WireView app was found in the background.
+const WM_APP_FOUND: u32 = WM_APP + 21;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Style(usize),
+    /// One of BarColor::ALL, or past its end: the custom color.
     Color(usize),
+    Swatch(usize),
+    MoreColors,
+    /// The alarm's color: 0 is red, 1 a custom one.
+    Warning(usize),
+    WarningSwatch(usize),
+    MoreWarningColors,
     Weight(usize),
     Theme(usize),
     SecondLine(usize),
-    /// A display's number; 0 is the main display.
-    Display(u8),
+    Language,
+    Display,
+    Browse,
     Notify,
     TestAlarm,
     Autostart,
     AutoUpdate,
     CheckNow,
 }
+
+type Target = (Hit, f32, f32, f32, f32);
 
 struct Window {
     hwnd: HWND,
@@ -58,11 +85,17 @@ struct Window {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     tracking: bool,
-    targets: Vec<(Hit, f32, f32, f32, f32)>,
-    /// The whole page's height; the window shows `view` of it, scrolled down by `scroll`.
-    height: i32,
+    targets: Vec<Target>,
+    /// The window's inside, in device pixels: the page is as wide; it shows `view` of the page's
+    /// `height`, scrolled down by `scroll`.
+    width: i32,
     view: i32,
+    height: i32,
     scroll: f32,
+    /// The display choices, named like Windows Settings names them (asked of Windows when needed,
+    /// not on every redraw).
+    displays: Vec<(u8, String)>,
+    app_path: Option<String>,
 }
 
 thread_local! {
@@ -85,8 +118,6 @@ struct View {
     autostart: bool,
     status: String,
     checking: bool,
-    /// The numbers of the other displays that have a taskbar.
-    other_displays: Vec<u8>,
 }
 
 fn view() -> Option<View> {
@@ -99,8 +130,27 @@ fn view() -> Option<View> {
         autostart: autostart_enabled(),
         status: app.update_status.clone(),
         checking: app.checking,
-        other_displays: win::taskbars().iter().filter(|b| !b.main && b.display > 0).map(|b| b.display).collect(),
     })
+}
+
+/// The colors offered for the normal color and for the warning color; each leaves out the other.
+fn palettes(v: &View) -> (Vec<Rgb>, Vec<Rgb>) {
+    (custom_palette(v.settings.warning_rgb()), custom_palette(v.settings.color.rgb(v.taskbar)))
+}
+
+/// Every display with a taskbar, the main one first, named as in Windows Settings.
+fn displays() -> Vec<(u8, String)> {
+    let names = win::display_names();
+    let list: Vec<(u8, Option<String>, bool)> = win::taskbars()
+        .iter()
+        .filter(|b| b.main || b.display > 0)
+        .map(|b| (b.display, names.iter().find(|n| n.0 == b.display && b.display > 0).map(|n| n.1.clone()), b.main))
+        .collect();
+    display_labels(&list)
+}
+
+fn app_path() -> Option<String> {
+    crate::wireview_app::known().map(|p| p.to_string_lossy().into_owned())
 }
 
 /// Opens the window, or brings it to the front if it's already open.
@@ -148,16 +198,27 @@ pub fn open() {
         };
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         WINDOW.with(|w| {
-            *w.borrow_mut() = Some(Window { hwnd, canvas, scale, hover: None, pressed: None, tracking: false, targets: Vec::new(), height: 0, view: 0, scroll: 0.0 })
+            *w.borrow_mut() = Some(Window {
+                hwnd,
+                canvas,
+                scale,
+                hover: None,
+                pressed: None,
+                tracking: false,
+                targets: Vec::new(),
+                width: 0,
+                view: 0,
+                height: 0,
+                scroll: 0.0,
+                displays: displays(),
+                app_path: app_path(),
+            })
         });
         apply_theme(hwnd);
-        with(|w| {
-            w.draw();
-            w.resize(None);
-            w.draw(); // now that the window's height is known: the scroll indicator
-        });
+        with(|w| w.place());
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        crate::wireview_app::search_in_background(hwnd, WM_APP_FOUND);
     }
 }
 
@@ -166,7 +227,7 @@ pub fn refresh() {
     with(|w| w.draw());
 }
 
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0);
+const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
 fn apply_theme(hwnd: HWND) {
     let dark = with_app(|a| a.ui_theme().dark).unwrap_or(true);
@@ -178,6 +239,15 @@ fn apply_theme(hwnd: HWND) {
         let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
+}
+
+/// The window's outer size for an inside of `w` by `h` device pixels.
+fn outer(w: i32, h: i32, scale: f32) -> (i32, i32) {
+    let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), (scale * 96.0).round() as u32);
+    }
+    (r.right - r.left, r.bottom - r.top)
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -195,6 +265,40 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            let (cw, ch) = ((lparam.0 & 0xFFFF) as i32, ((lparam.0 >> 16) & 0xFFFF) as i32);
+            with(|w| {
+                if cw > 0 && ch > 0 && (cw, ch) != (w.width, w.view) {
+                    w.width = cw;
+                    w.view = ch;
+                    w.draw();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let scale = with(|w| w.scale).unwrap_or(GetDpiForWindow(hwnd) as f32 / 96.0);
+            let (mw, mh) = outer(px(WIDTH, scale), px(MIN_HEIGHT, scale), scale);
+            let info = &mut *(lparam.0 as *mut MINMAXINFO);
+            info.ptMinTrackSize = POINT { x: mw, y: mh };
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            // Remember the size for next time (not when maximized).
+            if !IsZoomed(hwnd).as_bool() {
+                if let Some((cw, ch, scale)) = with(|w| (w.width, w.view, w.scale)) {
+                    let logical = |v: i32| (v as f32 / scale).round().clamp(0.0, u16::MAX as f32) as u16;
+                    with_app(|app| {
+                        let mut s = app.settings;
+                        s.window = (logical(cw), logical(ch));
+                        if s != app.settings {
+                            app.change(s);
+                        }
+                    });
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let notches = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
             with(|w| {
@@ -257,7 +361,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             })
             .flatten();
             if let Some(hit) = action {
-                act(hit);
+                act(hwnd, hit);
             }
             LRESULT(0)
         }
@@ -266,19 +370,33 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            let suggested = *(lparam.0 as *const RECT);
+            let r = *(lparam.0 as *const RECT);
+            with(|w| w.scale = (wparam.0 & 0xFFFF) as f32 / 96.0);
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            with(|w| w.draw());
+            LRESULT(0)
+        }
+        WM_APP_FOUND => {
             with(|w| {
-                w.scale = (wparam.0 & 0xFFFF) as f32 / 96.0;
-                w.draw();
-                w.resize(Some(suggested));
+                w.app_path = app_path();
                 w.draw();
             });
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE => {
+            with(|w| {
+                w.displays = displays();
+                w.draw();
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
             // The widget picks the new theme up on the same broadcast; follow it.
             apply_theme(hwnd);
-            with(|w| w.draw());
+            with(|w| {
+                w.displays = displays(); // also sent when a taskbar comes or goes
+                w.draw();
+            });
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
@@ -293,42 +411,202 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     }
 }
 
-fn act(hit: Hit) {
+fn act(hwnd: HWND, hit: Hit) {
+    let t = crate::lang::t();
     match hit {
         Hit::Autostart => set_autostart(!autostart_enabled()),
         Hit::TestAlarm => {
-            let _ = crate::alarm::show(
-                "Test: current imbalance on the GPU power cable",
-                "This is how WireView Taskbar warns you when the WireView raises its imbalance alarm.",
-            );
+            let _ = crate::alarm::show(t.test_title, t.test_text);
         }
         Hit::CheckNow => {
             with_app(|app| app.check_for_updates(true));
         }
+        Hit::Browse => {
+            if crate::wireview_app::choose(hwnd) {
+                with(|w| w.app_path = app_path());
+            }
+        }
+        Hit::Language => {
+            let Some(current) = with_app(|app| app.settings.language) else { return };
+            let mut items = vec![Item::choice(t.windows_language, 0, current.is_none())];
+            items.extend(Lang::ALL.iter().enumerate().map(|(i, l)| Item::choice(l.native_name(), i as u32 + 1, current == Some(*l))));
+            if let Some(id) = drop_down(hwnd, hit, items) {
+                change(|s| s.language = if id == 0 { None } else { Lang::ALL.get(id as usize - 1).copied() });
+                with(|w| w.displays = displays()); // "(main display)" is in the new language too
+            }
+        }
+        Hit::Display => {
+            let Some((list, shown)) = with(|w| w.displays.clone()).zip(with_app(|app| app.settings.display)) else { return };
+            let shown = if list.iter().any(|d| d.0 == shown) { shown } else { 0 };
+            let items = list.iter().map(|(n, name)| Item::choice(name, *n as u32, *n == shown)).collect();
+            if let Some(n) = drop_down(hwnd, hit, items) {
+                change(|s| s.display = n as u8);
+            }
+        }
+        Hit::MoreColors => {
+            let Some(start) = with_app(|app| app.settings.custom) else { return };
+            if let Some(c) = pick_color(hwnd, start) {
+                change(|s| {
+                    s.custom = c;
+                    s.color = BarColor::Custom(c);
+                });
+            }
+        }
+        Hit::MoreWarningColors => {
+            let Some(start) = with_app(|app| app.settings.warning_custom) else { return };
+            if let Some(c) = pick_color(hwnd, start) {
+                change(|s| {
+                    s.warning_custom = c;
+                    s.warning = Some(c);
+                });
+            }
+        }
         _ => {
-            with_app(|app| {
-                let mut s = app.settings;
-                match hit {
-                    Hit::Style(i) => s.style = Style::ALL[i],
-                    Hit::Color(i) => s.color = BarColor::ALL[i],
-                    Hit::Weight(i) => s.weight = TextWeight::MENU_ORDER[i],
-                    Hit::AutoUpdate => s.auto_update = !s.auto_update,
-                    Hit::Theme(i) => s.theme = ThemeMode::ALL[i],
-                    Hit::Display(n) => s.display = n,
-                    Hit::Notify => s.notify = !s.notify,
-                    Hit::SecondLine(i) => s.second_line = SecondLine::ALL[i],
-                    _ => {}
+            let Some(v) = view() else { return };
+            let (normal, warning) = palettes(&v);
+            let normal_rgb = v.settings.color.rgb(v.taskbar);
+            change(|s| match hit {
+            Hit::Style(i) => s.style = Style::ALL[i],
+            Hit::Color(i) => {
+                if i == BarColor::ALL.len() {
+                    s.custom = free_color(s.custom, s.warning_rgb());
                 }
-                if s != app.settings {
-                    app.change(s);
+                s.color = BarColor::ALL.get(i).copied().unwrap_or(BarColor::Custom(s.custom));
+            }
+            Hit::Swatch(i) => {
+                if let Some(&c) = normal.get(i) {
+                    s.custom = c;
+                    s.color = BarColor::Custom(c);
                 }
-            });
+            }
+            Hit::Warning(i) => {
+                if i == 1 {
+                    s.warning_custom = free_color(s.warning_custom, normal_rgb);
+                }
+                s.warning = (i == 1).then_some(s.warning_custom);
+            }
+            Hit::WarningSwatch(i) => {
+                if let Some(&c) = warning.get(i) {
+                    s.warning_custom = c;
+                    s.warning = Some(c);
+                }
+            }
+            Hit::Weight(i) => s.weight = TextWeight::MENU_ORDER[i],
+            Hit::AutoUpdate => s.auto_update = !s.auto_update,
+            Hit::Theme(i) => s.theme = ThemeMode::ALL[i],
+            Hit::Notify => s.notify = !s.notify,
+            Hit::SecondLine(i) => s.second_line = SecondLine::ALL[i],
+            _ => {}
+        })
         }
     }
-    if let Some(hwnd) = with(|w| w.hwnd) {
-        apply_theme(hwnd);
-    }
+    apply_theme(hwnd);
     refresh();
+}
+
+/// Changes the widget's settings (which saves them).
+fn change(f: impl FnOnce(&mut Settings)) {
+    with_app(|app| {
+        let mut s = app.settings;
+        f(&mut s);
+        if s != app.settings {
+            app.change(s);
+        }
+    });
+}
+
+/// Opens a drop-down list under the control `hit` and returns the chosen id.
+fn drop_down(hwnd: HWND, hit: Hit, items: Vec<Item>) -> Option<u32> {
+    let (rect, scale) = with(|w| w.screen_rect(hit).map(|r| (r, w.scale))).flatten()?;
+    let theme = with_app(|app| app.ui_theme())?;
+    crate::popup::track_list(hwnd, items, scale, theme.dark, theme.accent, rect)
+}
+
+/// Windows' own color dialog, opened on `start`.
+fn pick_color(owner: HWND, start: Rgb) -> Option<Rgb> {
+    use windows::Win32::UI::Controls::Dialogs::*;
+    let mut custom = [COLORREF(0x00FF_FFFF); 16];
+    let mut choose = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: COLORREF(start.0 as u32 | (start.1 as u32) << 8 | (start.2 as u32) << 16),
+        lpCustColors: custom.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN,
+        ..Default::default()
+    };
+    unsafe { ChooseColorW(&mut choose) }.as_bool().then(|| {
+        let c = choose.rgbResult.0;
+        Rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8)
+    })
+}
+
+/// Where the radio buttons of a card go: beside its label, right-aligned, when they all fit there;
+/// otherwise under the label, left-aligned, onto as many lines as they need. Gives each its x from the
+/// card's inner left and its line; line 0 is the label's own.
+fn flow(label_w: f32, widths: &[f32], avail: f32, gap: f32, beside_gap: f32) -> Vec<(f32, usize)> {
+    let total = widths.iter().sum::<f32>() + gap * (widths.len().max(1) - 1) as f32;
+    if label_w + beside_gap + total <= avail {
+        let mut x = avail - total;
+        return widths
+            .iter()
+            .map(|w| {
+                let at = (x, 0);
+                x += w + gap;
+                at
+            })
+            .collect();
+    }
+    let (mut x, mut line) = (0.0, 1);
+    widths
+        .iter()
+        .map(|w| {
+            if x > 0.0 && x + w > avail {
+                x = 0.0;
+                line += 1;
+            }
+            let at = (x, line);
+            x += w + gap;
+            at
+        })
+        .collect()
+}
+
+/// Shortens a path in the middle ("C:\Users\…\WireView2.exe") until it fits `max`.
+fn shorten(c: &mut Canvas, text: &str, size: f32, max: f32) -> String {
+    if c.measure(text, TEXT_FONT, 400, size).0 <= max {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut keep = chars.len();
+    while keep > 2 {
+        keep -= 1;
+        let tail = (keep * 2).div_ceil(3);
+        let head = keep - tail;
+        let short: String = chars[..head].iter().chain(['…'].iter()).chain(chars[chars.len() - tail..].iter()).collect();
+        if c.measure(&short, TEXT_FONT, 400, size).0 <= max {
+            return short;
+        }
+    }
+    "…".to_string()
+}
+
+struct Radio {
+    text: String,
+    weight: i32,
+    swatch: Option<Rgb>,
+    on: bool,
+    hit: Hit,
+}
+
+/// A card of radio buttons, laid out for the window's width.
+struct RadioCard {
+    label: &'static str,
+    hint: Option<&'static str>,
+    items: Vec<Radio>,
+    /// Each item's x from the card's inner left, and its line.
+    at: Vec<(f32, usize)>,
+    widths: Vec<f32>,
+    lines: usize,
 }
 
 impl Window {
@@ -337,39 +615,43 @@ impl Window {
         self.targets.iter().find(|(_, l, t, r, b)| x >= *l && x < *r && y >= *t && y < *b).map(|t| t.0)
     }
 
-    fn resize(&mut self, suggested: Option<RECT>) {
-        let w = px(WIDTH, self.scale);
+    /// A control's place on the screen.
+    fn screen_rect(&self, hit: Hit) -> Option<Rect> {
+        let &(_, l, t, r, b) = self.targets.iter().find(|t| t.0 == hit)?;
+        let mut corners = [POINT { x: l as i32, y: (t - self.scroll) as i32 }, POINT { x: r as i32, y: (b - self.scroll) as i32 }];
         unsafe {
-            // As tall as the page, but no taller than the screen allows; the rest scrolls.
-            let dpi = (self.scale * 96.0).round() as u32;
-            let mut frame = RECT::default();
-            let _ = AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE(0), dpi);
-            let screen = if IsWindowVisible(self.hwnd).as_bool() { win::monitor_of(self.hwnd) } else { win::monitor_of(win::find("Shell_TrayWnd")) };
-            let work = win::monitor_rect(screen, true).unwrap_or_default();
-            let room = work.height() - (frame.bottom - frame.top) - px(32.0, self.scale);
-            self.view = self.height.min(room.max(px(200.0, self.scale)));
-            let h = self.view;
-            let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
-            let _ = AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), dpi);
-            let (ow, oh) = (r.right - r.left, r.bottom - r.top);
-            let (x, y) = match suggested {
-                Some(s) => (s.left, s.top.min(work.bottom - oh).max(work.top)),
-                None => {
-                    // Centred on the screen with the taskbar.
-                    let work = win::monitor_rect(win::monitor_of(win::find("Shell_TrayWnd")), true).unwrap_or_default();
-                    (work.left + (work.width() - ow) / 2, work.top + (work.height() - oh) / 2)
-                }
-            };
+            let _ = ClientToScreen(self.hwnd, &mut corners[0]);
+            let _ = ClientToScreen(self.hwnd, &mut corners[1]);
+        }
+        Some(Rect { left: corners[0].x, top: corners[0].y, right: corners[1].x, bottom: corners[1].y })
+    }
+
+    /// Gives the new window its size (the remembered one, or a default that fits the screen) and centres
+    /// it on the screen with the taskbar.
+    fn place(&mut self) {
+        let (lw, lh) = with_app(|app| app.settings.window).unwrap_or((0, 0));
+        let (lw, lh) = if lw > 0 && lh > 0 { (lw as f32, lh as f32) } else { (WIDTH, START_HEIGHT) };
+        let work = win::monitor_rect(win::monitor_of(win::find("Shell_TrayWnd")), true).unwrap_or_default();
+        let (fw, fh) = outer(0, 0, self.scale);
+        let cw = px(lw.max(WIDTH), self.scale).min(work.width() - fw);
+        let ch = px(lh.max(MIN_HEIGHT), self.scale).min(work.height() - fh - px(32.0, self.scale));
+        let (ow, oh) = outer(cw, ch, self.scale);
+        let (x, y) = (work.left + (work.width() - ow) / 2, work.top + (work.height() - oh) / 2);
+        unsafe {
             let _ = SetWindowPos(self.hwnd, None, x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
 
     fn draw(&mut self) {
+        if self.width <= 0 || self.view <= 0 {
+            return;
+        }
         let Some(v) = view() else { return };
+        let t = crate::lang::t();
         let p = palette(v.theme.dark);
         let s = self.scale;
         let u = |x: f32| px(x, s) as f32;
-        let w = u(WIDTH);
+        let w = self.width as f32;
         let accent = v.theme.accent;
         let (hover, pressed) = (self.hover, self.pressed);
         let state = |hit: Hit| if pressed == Some(hit) { 2 } else if hover == Some(hit) && pressed.is_none() { 1 } else { 0 };
@@ -382,37 +664,162 @@ impl Window {
         let card_x = u(PAD);
         let card_w = w - 2.0 * u(PAD);
         let inner_x = card_x + u(CARD_PAD);
-        let inner_r = card_x + card_w - u(CARD_PAD);
+        let inner_w = card_w - 2.0 * u(CARD_PAD);
+        let inner_r = inner_x + inner_w;
+        let custom_on = matches!(v.settings.color, BarColor::Custom(_));
+
+        // Measuring, before anything is drawn.
+        let c = &mut self.canvas;
+        let mut measure = |text: &str, weight: i32, size: f32| c.measure(text, TEXT_FONT, weight, size).0.ceil();
+
+        // The info box: what the colors mean, one wrapped line or more per color.
+        let info_names = [t.normal, t.imbalance, t.no_reading];
+        let info_label = info_names.iter().map(|n| measure(n, 600, INFO_FONT * s) + u(12.0)).fold(u(INFO_LABEL), f32::max);
+        let info_text_x = u(CARD_PAD) + u(28.0) + info_label;
+        let info_text_w = card_w - info_text_x - u(CARD_PAD);
+
+        // Cards of radio buttons.
+        let radio_card = |measure: &mut dyn FnMut(&str, i32, f32) -> f32, label: &'static str, hint: Option<&'static str>, items: Vec<Radio>| {
+            let label_w = measure(label, 400, FONT * s).max(hint.map_or(0.0, |h| measure(h, 400, SMALL * s)));
+            let widths: Vec<f32> = items.iter().map(|r| u(28.0) + if r.swatch.is_some() { u(18.0) } else { 0.0 } + measure(&r.text, r.weight, FONT * s)).collect();
+            let at = flow(label_w, &widths, inner_w, u(RADIO_GAP), u(32.0));
+            let lines = at.iter().map(|a| a.1).max().unwrap_or(0);
+            RadioCard { label, hint, items, at, widths, lines }
+        };
+        let second = radio_card(
+            &mut measure,
+            t.second_line,
+            Some(t.second_line_hint),
+            SecondLine::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(i, l)| Radio { text: l.label(), weight: 400, swatch: None, on: v.settings.second_line == l, hit: Hit::SecondLine(i) })
+                .collect(),
+        );
+        let mut color_items: Vec<Radio> = BarColor::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, bc)| Radio { text: bc.label(v.taskbar).to_string(), weight: 400, swatch: None, on: v.settings.color == bc, hit: Hit::Color(i) })
+            .collect();
+        color_items.push(Radio { text: t.custom.to_string(), weight: 400, swatch: Some(v.settings.custom), on: custom_on, hit: Hit::Color(BarColor::ALL.len()) });
+        let colors = radio_card(&mut measure, t.color, None, color_items);
+        let warning_on = v.settings.warning.is_some();
+        let warnings = radio_card(
+            &mut measure,
+            t.warning_color,
+            Some(t.warning_hint),
+            vec![
+                Radio { text: t.red.to_string(), weight: 400, swatch: None, on: !warning_on, hit: Hit::Warning(0) },
+                Radio { text: t.custom.to_string(), weight: 400, swatch: Some(v.settings.warning_custom), on: warning_on, hit: Hit::Warning(1) },
+            ],
+        );
+        let weights = radio_card(
+            &mut measure,
+            t.text_weight,
+            None,
+            TextWeight::MENU_ORDER
+                .into_iter()
+                .enumerate()
+                .map(|(i, wt)| Radio { text: wt.label().to_string(), weight: wt.value(), swatch: None, on: v.settings.weight == wt, hit: Hit::Weight(i) })
+                .collect(),
+        );
+        let themes = radio_card(
+            &mut measure,
+            t.theme,
+            Some(t.theme_hint),
+            ThemeMode::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(i, m)| Radio { text: m.label().to_string(), weight: 400, swatch: None, on: v.settings.theme == m, hit: Hit::Theme(i) })
+                .collect(),
+        );
+
+        // Drop-down lists: as wide as their longest choice.
+        let language = v.settings.language.map_or(t.windows_language, |l| l.native_name());
+        let combo = |measure: &mut dyn FnMut(&str, i32, f32) -> f32, choices: &mut dyn Iterator<Item = &str>| {
+            let widest = choices.map(|c| measure(c, 400, FONT * s)).fold(0.0, f32::max);
+            (widest + u(12.0) + u(40.0)).max(u(COMBO_W)).min(inner_w * 0.6).round()
+        };
+        let language_w = combo(&mut measure, &mut std::iter::once(t.windows_language).chain(Lang::ALL.iter().map(|l| l.native_name())));
+        let display_w = combo(&mut measure, &mut self.displays.iter().map(|d| d.1.as_str()));
+        // Buttons sized to their text.
+        let button = |measure: &mut dyn FnMut(&str, i32, f32) -> f32, text: &str| (measure(text, 400, FONT * s) + u(24.0) * 2.0).max(u(96.0)).round();
+        let browse_w = button(&mut measure, t.browse);
+        let test_w = button(&mut measure, t.send_test);
+        let more_w = button(&mut measure, t.more_colors);
+        let check_w = (u(34.0) + measure(t.menu_check_updates, 400, FONT * s) + u(16.0)).round();
+        let toggle_text_w = measure(t.on, 400, FONT * s).max(measure(t.off, 400, FONT * s));
+        let app_text = match &self.app_path {
+            Some(path) => shorten(c, path, SMALL * s, inner_w - browse_w - u(24.0)),
+            None => t.wireview_app_missing.to_string(),
+        };
+        let display_hint = if self.displays.len() > 1 { t.display_hint } else { t.display_more };
+        let version = fill(t.version, &[env!("CARGO_PKG_VERSION")]);
+        let status = if v.checking { t.checking.to_string() } else { v.status.clone() };
+        // Cards with a label and controls: the controls go under the label when they don't fit beside it.
+        let mut measure = |text: &str, weight: i32, size: f32| c.measure(text, TEXT_FONT, weight, size).0.ceil();
+        let toggle_w = toggle_text_w + u(12.0) + u(40.0);
+        let controls: [(f32, f32); 7] = [
+            (measure(t.language, 400, FONT * s), language_w),
+            (measure(t.display, 400, FONT * s).max(measure(display_hint, 400, SMALL * s)), display_w),
+            (measure(t.wireview_app, 400, FONT * s).max(measure(&app_text, 400, SMALL * s)), browse_w),
+            (measure(t.alarm_notification, 400, FONT * s).max(measure(t.alarm_hint, 400, SMALL * s)), test_w + u(16.0) + toggle_w),
+            (measure(t.start_with_windows, 400, FONT * s).max(measure(t.start_hint, 400, SMALL * s)), toggle_w),
+            (measure(t.update_auto, 400, FONT * s).max(measure(t.update_auto_hint, 400, SMALL * s)), toggle_w),
+            (measure(&version, 400, FONT * s).max(measure(&status, 400, SMALL * s)), check_w),
+        ];
+        let under: Vec<bool> = controls.iter().map(|(label_w, controls_w)| label_w + u(32.0) + controls_w > inner_w).collect();
 
         // Card heights, top to bottom.
+        let radio_h = |card: &RadioCard| if card.lines == 0 { u(ROW) } else { u(ROW) - u(10.0) + card.lines as f32 * u(RADIO_LINE) + u(14.0) };
         let label_h = u(20.0);
         let tiles_h = u(TILE_H) + u(6.0) + u(32.0);
-        let row = u(68.0);
-        // The info box: what the colors mean, one wrapped line or two per color.
-        let info_text_x = u(CARD_PAD) + u(20.0) + u(INFO_LABEL);
-        let info_text_w = card_w - info_text_x - u(CARD_PAD);
+        let row = u(ROW);
+        let row_h = |i: usize| if under[i - FIRST_GENERAL] { u(ROW) - u(10.0) + u(BUTTON_H) + u(14.0) } else { row };
         let info_rows: Vec<(Rgb, &str, f32, Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>)> = [
-            (bar_color(v.settings.color, false, true, v.theme), "Normal", "The current is spread evenly over the six 12 V wires."),
-            (RED, "Imbalance", "Some wires carry much more current than others: the WireView's own alarm. Check that the power connector is pushed in fully at both ends."),
-            (GREY, "No reading", "The WireView isn't connected, or another app is using it, such as WireView's own software."),
+            (v.settings.color.rgb(v.theme), t.normal, t.normal_text),
+            (v.settings.warning_rgb(), t.imbalance, t.imbalance_text),
+            (GREY, t.no_reading, t.no_reading_text),
         ]
         .into_iter()
         .map(|(rgb, name, text)| {
-            let layout = self.canvas.paragraph(text, TEXT_FONT, 400, INFO_FONT * s, info_text_w);
+            let layout = c.paragraph(text, TEXT_FONT, 400, INFO_FONT * s, info_text_w);
             let h = layout.as_ref().map_or(u(20.0), |l| Canvas::layout_height(l).max(u(20.0)));
             (rgb, name, h, layout)
         })
         .collect();
         let info_h = u(CARD_PAD) + u(20.0) + u(10.0) + info_rows.iter().map(|r| r.2 + u(8.0)).sum::<f32>() - u(8.0) + u(CARD_PAD);
-        let heights = [info_h, u(CARD_PAD) + label_h + u(12.0) + tiles_h + u(CARD_PAD) - u(4.0), row, row, row, row, row, row, row, row, row];
-        // Page title and the info box, then two groups under headings: Appearance (cards 1-5) and
-        // General (6-10).
+        // Picking a custom color: Windows' colors under the radio buttons, then "More colors".
+        let (swatches, warning_swatches) = palettes(&v);
+        let per_row = (((inner_w + u(SWATCH_GAP)) / (u(SWATCH) + u(SWATCH_GAP))).floor() as usize).max(1);
+        let grid_h = |n: usize| n.div_ceil(per_row) as f32 * (u(SWATCH) + u(SWATCH_GAP)) - u(SWATCH_GAP);
+        let picker_h = |n: usize| grid_h(n) + u(12.0) + u(BUTTON_H) + u(CARD_PAD) - u(8.0);
+        let colors_h = radio_h(&colors) + if custom_on { picker_h(swatches.len()) } else { 0.0 };
+        let warnings_h = radio_h(&warnings) + if warning_on { picker_h(warning_swatches.len()) } else { 0.0 };
+        let heights = [
+            info_h,
+            u(CARD_PAD) + label_h + u(12.0) + tiles_h + u(CARD_PAD) - u(4.0),
+            radio_h(&second),
+            colors_h,
+            warnings_h,
+            radio_h(&weights),
+            radio_h(&themes),
+            row_h(7),  // language
+            row_h(8),  // display
+            row_h(9),  // WireView app
+            row_h(10), // alarm
+            row_h(11), // start with Windows
+            row_h(12), // update automatically
+            row_h(13), // version
+        ];
+        // Page title and the info box, then two groups under headings: Appearance (cards 1-6) and
+        // General (7-13).
         let title_h = u(40.0);
         let mut tops = Vec::new();
         let mut headings = Vec::new();
         let mut y = u(PAD) + title_h + u(16.0);
         for (i, h) in heights.iter().enumerate() {
-            if i == 1 || i == 6 {
+            if i == 1 || i == FIRST_GENERAL {
                 y += u(SECTION_GAP) - u(CARD_GAP);
                 headings.push(y);
                 y += u(HEADING) + u(8.0);
@@ -422,32 +829,67 @@ impl Window {
         }
         let height = (y - u(CARD_GAP) + u(PAD)) as i32;
         self.height = height;
-        let max_scroll = if self.view > 0 { (height - self.view).max(0) as f32 } else { 0.0 };
+        let max_scroll = (height - self.view).max(0) as f32;
         self.scroll = self.scroll.clamp(0.0, max_scroll).round();
         let (scroll, view) = (self.scroll, self.view as f32);
-        if self.canvas.begin(w as i32, height, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }).is_err() {
+        // The page fills the window even when it's shorter.
+        if self.canvas.begin(w as i32, height.max(self.view), D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }).is_err() {
             return;
         }
-        let mut targets: Vec<(Hit, f32, f32, f32, f32)> = Vec::new();
+        let mut targets: Vec<Target> = Vec::new();
         let c = &mut self.canvas;
 
         // Page title and group headings, like Windows Settings.
-        c.text("Settings", "Segoe UI Variable Display", 600, 28.0 * s, u(PAD), u(PAD), w, title_h, Align::Left, p.text);
-        for (y, text) in headings.iter().zip(["Appearance", "General"]) {
-            c.text(text, TEXT_FONT, 600, FONT * s, card_x, *y, w, u(HEADING), Align::Left, p.text);
+        c.text(t.menu_settings, "Segoe UI Variable Display", 600, 28.0 * s, u(PAD), u(PAD), w - 2.0 * u(PAD), title_h, Align::Left, p.text);
+        for (y, text) in headings.iter().zip([t.appearance, t.general]) {
+            c.text(text, TEXT_FONT, 600, FONT * s, card_x, *y, card_w, u(HEADING), Align::Left, p.text);
         }
 
         let card_box = |c: &mut Canvas, i: usize| {
             c.fill_round_rect(card_x, tops[i], card_w, heights[i], u(CARD_RADIUS), card);
             c.stroke_round_rect(card_x + 0.5, tops[i] + 0.5, card_w - 1.0, heights[i] - 1.0, u(CARD_RADIUS), card_edge, 1.0);
         };
+        // A card's label, with a hint under it, in the card's first ROW of height.
         let label = |c: &mut Canvas, text: &str, i: usize, secondary: Option<&str>| {
             if let Some(sub) = secondary {
-                c.text(text, TEXT_FONT, 400, FONT * s, inner_x, tops[i] + u(14.0), w, u(20.0), Align::Left, p.text);
-                c.text(sub, TEXT_FONT, 400, SMALL * s, inner_x, tops[i] + u(34.0), w, u(18.0), Align::Left, p.secondary);
+                c.text(text, TEXT_FONT, 400, FONT * s, inner_x, tops[i] + u(14.0), inner_w, u(20.0), Align::Left, p.text);
+                c.text(sub, TEXT_FONT, 400, SMALL * s, inner_x, tops[i] + u(34.0), inner_w, u(18.0), Align::Left, p.secondary);
             } else {
-                c.text(text, TEXT_FONT, 400, FONT * s, inner_x, tops[i], w, heights[i], Align::Left, p.text);
+                c.text(text, TEXT_FONT, 400, FONT * s, inner_x, tops[i], inner_w, row, Align::Left, p.text);
             }
+        };
+        // A Windows 11 button; `icon` is a Segoe Fluent Icons glyph before the text.
+        let push_button = |c: &mut Canvas, targets: &mut Vec<Target>, hit: Hit, text: &str, icon: Option<&str>, x: f32, y: f32, bw: f32| {
+            let bh = u(BUTTON_H);
+            let st = state(hit);
+            c.fill_round_rect(x, y, bw, bh, u(4.0), p.button[st]);
+            c.stroke_round_rect(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);
+            if let Some(glyph) = icon {
+                c.text(glyph, ICON_FONT, 400, u(14.0), x + u(12.0), y, u(16.0), bh, Align::Center, p.text);
+                c.text(text, TEXT_FONT, 400, FONT * s, x + u(34.0), y, bw - u(40.0), bh, Align::Left, p.text);
+            } else {
+                c.text(text, TEXT_FONT, 400, FONT * s, x, y, bw, bh, Align::Center, p.text);
+            }
+            targets.push((hit, x, y, x + bw, y + bh));
+        };
+        // A Windows 11 drop-down list (combo box), right-aligned in a card.
+        // Where a card's controls end on the right, and their middle: beside the label, or under it.
+        let anchor = |i: usize| {
+            if under[i - FIRST_GENERAL] {
+                (inner_x + controls[i - FIRST_GENERAL].1, tops[i] + row - u(10.0) + u(BUTTON_H) / 2.0)
+            } else {
+                (inner_r, tops[i] + row / 2.0)
+            }
+        };
+        let combo_box = |c: &mut Canvas, targets: &mut Vec<Target>, hit: Hit, text: &str, i: usize, bw: f32| {
+            let (right, cy) = anchor(i);
+            let (x, y, bh) = (right - bw, (cy - u(BUTTON_H) / 2.0).round(), u(BUTTON_H));
+            let st = state(hit);
+            c.fill_round_rect(x, y, bw, bh, u(4.0), p.button[st]);
+            c.stroke_round_rect(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);
+            c.text(text, TEXT_FONT, 400, FONT * s, x + u(12.0), y, bw - u(44.0), bh, Align::Left, p.text);
+            c.text("\u{E70D}", ICON_FONT, 400, u(12.0), x + bw - u(32.0), y, u(20.0), bh, Align::Center, p.secondary);
+            targets.push((hit, x, y, x + bw, y + bh));
         };
 
         // 0. What the colors mean, like a Windows 11 info bar.
@@ -455,11 +897,11 @@ impl Window {
         let (ix, iy) = (inner_x, tops[0] + u(CARD_PAD));
         c.fill_circle(ix + u(8.0), iy + u(10.0), u(8.0), color(accent, 1.0), color(accent, 0.0), 0.0);
         c.text("i", TEXT_FONT, 700, 11.0 * s, ix, iy + u(1.0), u(16.0), u(18.0), Align::Center, p.on_accent);
-        c.text("What the colors mean", TEXT_FONT, 600, FONT * s, ix + u(28.0), iy, w, u(20.0), Align::Left, p.text);
+        c.text(t.colors_title, TEXT_FONT, 600, FONT * s, ix + u(28.0), iy, inner_w - u(28.0), u(20.0), Align::Left, p.text);
         let mut ry = iy + u(20.0) + u(10.0);
         for (rgb, name, h, layout) in &info_rows {
             c.fill_circle(ix + u(8.0), ry + u(10.0), u(5.0), color(*rgb, 1.0), color(*rgb, 0.0), 0.0);
-            c.text(name, TEXT_FONT, 600, INFO_FONT * s, ix + u(28.0), ry, u(INFO_LABEL), u(20.0), Align::Left, p.text);
+            c.text(name, TEXT_FONT, 600, INFO_FONT * s, ix + u(28.0), ry, info_label, u(20.0), Align::Left, p.text);
             if let Some(l) = layout {
                 c.draw_layout(l, card_x + info_text_x, ry + u(1.0), p.secondary);
             }
@@ -468,7 +910,7 @@ impl Window {
 
         // 1. Style: live previews.
         card_box(c, 1);
-        c.text("Style", TEXT_FONT, 400, FONT * s, inner_x, tops[1] + u(CARD_PAD), w, label_h, Align::Left, p.text);
+        c.text(t.style, TEXT_FONT, 400, FONT * s, inner_x, tops[1] + u(CARD_PAD), inner_w, label_h, Align::Left, p.text);
         let tiles_y = tops[1] + u(CARD_PAD) + label_h + u(12.0);
         // The previews follow the window's theme, so they never stand out as black boxes on a light page.
         let taskbar_bg = if v.theme.dark { color(Rgb(28, 28, 28), 1.0) } else { color(Rgb(243, 243, 243), 1.0) };
@@ -486,80 +928,89 @@ impl Window {
             c.translate(ox, oy);
             paint(c, Settings { style, ..v.settings }, &v.state, v.theme, &v.separator, s);
             c.translate(0.0, 0.0);
-            let name = match style {
-                Style::BarsHighestPower => format!("Bars + highest wire + {}", v.settings.second_line.name().to_lowercase()),
-                _ => style.menu_name().to_string(),
-            };
-            if let Some(layout) = c.paragraph(&name, TEXT_FONT, 400, SMALL * s, tw) {
+            if let Some(layout) = c.paragraph(&style.label(v.settings.second_line), TEXT_FONT, 400, SMALL * s, tw) {
                 c.draw_layout(&layout, x, tiles_y + th + u(6.0), if selected { p.text } else { p.secondary });
             }
             targets.push((Hit::Style(i), x, tiles_y, x + tw, tiles_y + tiles_h));
         }
 
-        // Radio buttons in a row, right-aligned in a card.
-        let radios = |c: &mut Canvas, targets: &mut Vec<(Hit, f32, f32, f32, f32)>, i: usize, items: Vec<(String, Option<Rgb>, i32, bool, Hit)>| {
-            let cy = tops[i] + heights[i] / 2.0;
-            let widths: Vec<f32> = items
-                .iter()
-                .map(|(t, sw, wt, _, _)| u(20.0) + u(8.0) + if sw.is_some() { u(18.0) } else { 0.0 } + c.measure(t, TEXT_FONT, *wt, FONT * s).0.ceil())
-                .collect();
-            let total: f32 = widths.iter().sum::<f32>() + u(24.0) * (items.len() as f32 - 1.0);
-            let mut x = inner_r - total;
-            for ((text, swatch, weight, on, hit), width) in items.into_iter().zip(widths) {
-                let st = state(hit);
+        // Radio buttons: beside the label, or under it when the window is too narrow.
+        let radios = |c: &mut Canvas, targets: &mut Vec<Target>, i: usize, card: &RadioCard| {
+            label(c, card.label, i, card.hint);
+            for ((item, &(ax, line)), &width) in card.items.iter().zip(&card.at).zip(&card.widths) {
+                let cy = if line == 0 { tops[i] + row / 2.0 } else { tops[i] + row - u(10.0) + (line - 1) as f32 * u(RADIO_LINE) + u(RADIO_LINE) / 2.0 };
+                let x = inner_x + ax;
+                let st = state(item.hit);
                 let r = u(10.0);
-                if on {
+                if item.on {
                     c.fill_circle(x + r, cy, r, color(accent, [1.0, 0.9, 0.8][st]), color(accent, 0.0), 0.0);
                     c.fill_circle(x + r, cy, u([6.0, 7.0, 5.0][st]), p.on_accent, p.on_accent, 0.0);
                 } else {
                     c.fill_circle(x + r, cy, r - 0.5, p.button[st], p.check_edge, 1.0);
                 }
                 let mut tx = x + u(28.0);
-                if let Some(rgb) = swatch {
+                if let Some(rgb) = item.swatch {
                     c.fill_circle(tx + u(6.0), cy, u(6.0), color(rgb, 1.0), p.button_edge, 1.0);
                     tx += u(18.0);
                 }
-                c.text(&text, TEXT_FONT, weight, FONT * s, tx, cy - u(12.0), width, u(24.0), Align::Left, p.text);
-                targets.push((hit, x - u(4.0), cy - u(16.0), x + width + u(4.0), cy + u(16.0)));
-                x += width + u(24.0);
+                c.text(&item.text, TEXT_FONT, item.weight, FONT * s, tx, cy - u(12.0), width, u(24.0), Align::Left, p.text);
+                targets.push((item.hit, x - u(4.0), cy - u(16.0), x + width + u(4.0), cy + u(16.0)));
             }
         };
 
         // 2. The two-line style's second line: power or a temperature.
         card_box(c, 2);
-        label(c, "Second line", 2, Some("In the style with two lines"));
-        let lines = SecondLine::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(i, l)| (l.name().to_string(), None, 400, v.settings.second_line == l, Hit::SecondLine(i)))
-            .collect();
-        radios(c, &mut targets, 2, lines);
+        radios(c, &mut targets, 2, &second);
 
-        // 3. Color.
+        // Windows' colors under a card's radio buttons, then "More colors".
+        let picker = |c: &mut Canvas, targets: &mut Vec<Target>, gy: f32, colors: &[Rgb], chosen: Option<Rgb>, hit: fn(usize) -> Hit, more: Hit| {
+            for (i, rgb) in colors.iter().enumerate() {
+                let x = inner_x + (i % per_row) as f32 * (u(SWATCH) + u(SWATCH_GAP));
+                let y = gy + (i / per_row) as f32 * (u(SWATCH) + u(SWATCH_GAP));
+                c.fill_round_rect(x, y, u(SWATCH), u(SWATCH), u(4.0), color(*rgb, 1.0));
+                if chosen == Some(*rgb) {
+                    // The chosen color: a ring in the text color with a gap, as in Windows Settings.
+                    c.stroke_round_rect(x - u(3.0), y - u(3.0), u(SWATCH) + u(6.0), u(SWATCH) + u(6.0), u(6.0), p.text, u(2.0));
+                } else if state(hit(i)) > 0 {
+                    c.stroke_round_rect(x + 0.5, y + 0.5, u(SWATCH) - 1.0, u(SWATCH) - 1.0, u(4.0), p.text, 1.0);
+                }
+                targets.push((hit(i), x, y, x + u(SWATCH), y + u(SWATCH)));
+            }
+            push_button(c, targets, more, t.more_colors, None, inner_x, gy + grid_h(colors.len()) + u(12.0), more_w);
+        };
+
+        // 3. Color, with Windows' colors to pick from for a custom one.
         card_box(c, 3);
-        label(c, "Color", 3, None);
-        let colors = BarColor::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(i, bc)| (bc.label(v.taskbar).to_string(), None, 400, v.settings.color == bc, Hit::Color(i)))
-            .collect();
-        radios(c, &mut targets, 3, colors);
+        radios(c, &mut targets, 3, &colors);
+        if custom_on {
+            let chosen = match v.settings.color {
+                BarColor::Custom(c) => Some(c),
+                _ => None,
+            };
+            picker(c, &mut targets, tops[3] + radio_h(&colors) - u(8.0), &swatches, chosen, Hit::Swatch, Hit::MoreColors);
+        }
 
-        // 4. Text weight: each option in its own weight.
+        // 4. The alarm's color: red, or one of the user's own.
         card_box(c, 4);
-        label(c, "Text weight", 4, None);
-        let weights = TextWeight::MENU_ORDER
-            .into_iter()
-            .enumerate()
-            .map(|(i, wt)| (wt.name().to_string(), None, wt.value(), v.settings.weight == wt, Hit::Weight(i)))
-            .collect();
-        radios(c, &mut targets, 4, weights);
+        radios(c, &mut targets, 4, &warnings);
+        if warning_on {
+            picker(c, &mut targets, tops[4] + radio_h(&warnings) - u(8.0), &warning_swatches, v.settings.warning, Hit::WarningSwatch, Hit::MoreWarningColors);
+        }
+
+        // 5. Text weight: each option in its own weight.
+        card_box(c, 5);
+        radios(c, &mut targets, 5, &weights);
+
+        // 6. Theme for menus and windows.
+        card_box(c, 6);
+        radios(c, &mut targets, 6, &themes);
 
         // Windows 11 toggle switch with "On"/"Off" before it.
-        let toggle = |c: &mut Canvas, targets: &mut Vec<(Hit, f32, f32, f32, f32)>, i: usize, on: bool, hit: Hit| {
+        let toggle = |c: &mut Canvas, targets: &mut Vec<Target>, i: usize, on: bool, hit: Hit| {
             let (tw, th) = (u(40.0), u(20.0));
-            let x = inner_r - tw;
-            let y = tops[i] + ((heights[i] - th) / 2.0).round();
+            let (right, cy) = anchor(i);
+            let x = right - tw;
+            let y = (cy - th / 2.0).round();
             let st = state(hit);
             if on {
                 c.fill_round_rect(x, y, tw, th, th / 2.0, color(accent, [1.0, 0.9, 0.8][st]));
@@ -569,70 +1020,50 @@ impl Window {
                 c.stroke_round_rect(x + 0.5, y + 0.5, tw - 1.0, th - 1.0, th / 2.0 - 0.5, p.check_edge, 1.0);
                 c.fill_circle(x + th / 2.0, y + th / 2.0, u([6.0, 7.0, 7.0][st]) - u(1.0), p.secondary, p.secondary, 0.0);
             }
-            c.text(if on { "On" } else { "Off" }, TEXT_FONT, 400, FONT * s, x - u(60.0), y - u(2.0), u(48.0), th + u(4.0), Align::Right, p.text);
-            targets.push((hit, x - u(64.0), tops[i], inner_r + u(CARD_PAD), tops[i] + heights[i]));
+            let text_x = x - u(12.0) - toggle_text_w;
+            c.text(if on { t.on } else { t.off }, TEXT_FONT, 400, FONT * s, text_x, y - u(2.0), toggle_text_w, th + u(4.0), Align::Right, p.text);
+            targets.push((hit, text_x - u(4.0), y - u(8.0), right + u(CARD_PAD), y + th + u(8.0)));
+            text_x
         };
+        let button_y = |i: usize| (anchor(i).1 - u(BUTTON_H) / 2.0).round();
 
-        // 5. Theme for menus and windows.
-        card_box(c, 5);
-        label(c, "Theme", 5, Some("Menus and windows"));
-        let themes = ThemeMode::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| (t.name().to_string(), None, 400, v.settings.theme == t, Hit::Theme(i)))
-            .collect();
-        radios(c, &mut targets, 5, themes);
-
-        // 6. Which display's taskbar.
-        card_box(c, 6);
-        let shown = if v.other_displays.contains(&v.settings.display) { v.settings.display } else { 0 };
-        let mut displays = vec![("Main display".to_string(), None, 400, shown == 0, Hit::Display(0))];
-        displays.extend(v.other_displays.iter().map(|&n| (format!("Display {n}"), None, 400, shown == n, Hit::Display(n))));
-        let hint = if v.other_displays.is_empty() { "Turn on \"Show my taskbar on all displays\" in Windows for more" } else { "The taskbar that shows the widget" };
-        label(c, "Display", 6, Some(hint));
-        radios(c, &mut targets, 6, displays);
-
-        // 7. The alarm as a Windows notification, with a test.
+        // 7. Language.
         card_box(c, 7);
-        label(c, "Alarm notification", 7, Some("Important, so it also shows while you game"));
-        toggle(c, &mut targets, 7, v.settings.notify, Hit::Notify);
-        {
-            let (bw, bh) = (u(96.0), u(32.0));
-            let (bx, by) = (inner_r - u(40.0) - u(64.0) - u(12.0) - bw, tops[7] + ((heights[7] - bh) / 2.0).round());
-            let st = state(Hit::TestAlarm);
-            c.fill_round_rect(bx, by, bw, bh, u(4.0), p.button[st]);
-            c.stroke_round_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);
-            c.text("Send test", TEXT_FONT, 400, FONT * s, bx, by, bw, bh, Align::Center, p.text);
-            targets.push((Hit::TestAlarm, bx, by, bx + bw, by + bh));
-        }
+        label(c, t.language, 7, None);
+        combo_box(c, &mut targets, Hit::Language, language, 7, language_w);
 
-        // 8. Start with Windows.
+        // 8. Which display's taskbar, by the monitors' own names.
         card_box(c, 8);
-        label(c, "Start with Windows", 8, Some("Show the widget after you sign in"));
-        toggle(c, &mut targets, 8, v.autostart, Hit::Autostart);
+        let shown = if self.displays.iter().any(|d| d.0 == v.settings.display) { v.settings.display } else { 0 };
+        let shown_name = self.displays.iter().find(|d| d.0 == shown).map_or(String::new(), |d| d.1.clone());
+        label(c, t.display, 8, Some(display_hint));
+        combo_box(c, &mut targets, Hit::Display, &shown_name, 8, display_w);
 
-        // 9. Automatic updates.
+        // 9. The WireView app the widget opens on a double-click.
         card_box(c, 9);
-        label(c, "Update automatically", 9, Some("Install new versions from GitHub by itself"));
-        toggle(c, &mut targets, 9, v.settings.auto_update, Hit::AutoUpdate);
+        label(c, t.wireview_app, 9, Some(&app_text));
+        push_button(c, &mut targets, Hit::Browse, t.browse, None, anchor(9).0 - browse_w, button_y(9), browse_w);
 
-        // 10. Version and "Check for updates".
+        // 10. The alarm as a Windows notification, with a test.
         card_box(c, 10);
-        let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
-        let status = if v.checking { "Checking for updates…".to_string() } else { v.status.clone() };
-        if status.is_empty() {
-            label(c, &version, 10, None);
-        } else {
-            label(c, &version, 10, Some(&status));
-        }
-        let (bw, bh) = (u(160.0), u(32.0));
-        let (bx, by) = (inner_r - bw, tops[10] + ((heights[10] - bh) / 2.0).round());
-        let st = state(Hit::CheckNow);
-        c.fill_round_rect(bx, by, bw, bh, u(4.0), p.button[st]);
-        c.stroke_round_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);
-        c.text("\u{E895}", ICON_FONT, 400, u(14.0), bx + u(12.0), by, u(16.0), bh, Align::Center, p.text);
-        c.text("Check for updates", TEXT_FONT, 400, FONT * s, bx + u(34.0), by, bw - u(40.0), bh, Align::Left, p.text);
-        targets.push((Hit::CheckNow, bx, by, bx + bw, by + bh));
+        label(c, t.alarm_notification, 10, Some(t.alarm_hint));
+        let toggle_left = toggle(c, &mut targets, 10, v.settings.notify, Hit::Notify);
+        push_button(c, &mut targets, Hit::TestAlarm, t.send_test, None, toggle_left - u(16.0) - test_w, button_y(10), test_w);
+
+        // 11. Start with Windows.
+        card_box(c, 11);
+        label(c, t.start_with_windows, 11, Some(t.start_hint));
+        toggle(c, &mut targets, 11, v.autostart, Hit::Autostart);
+
+        // 12. Automatic updates.
+        card_box(c, 12);
+        label(c, t.update_auto, 12, Some(t.update_auto_hint));
+        toggle(c, &mut targets, 12, v.settings.auto_update, Hit::AutoUpdate);
+
+        // 13. Version and "Check for updates".
+        card_box(c, 13);
+        label(c, &version, 13, (!status.is_empty()).then_some(status.as_str()));
+        push_button(c, &mut targets, Hit::CheckNow, t.menu_check_updates, Some("\u{E895}"), anchor(13).0 - check_w, button_y(13), check_w);
 
         // A thin Windows 11 scroll indicator when the page is taller than the window.
         if max_scroll > 0.0 {
@@ -648,5 +1079,27 @@ impl Window {
                 let _ = InvalidateRect(self.hwnd, None, false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radio_buttons_sit_beside_the_label_when_they_fit() {
+        let at = flow(100.0, &[80.0, 80.0, 80.0], 560.0, 24.0, 32.0);
+        assert_eq!(at, vec![(272.0, 0), (376.0, 0), (480.0, 0)]);
+    }
+
+    #[test]
+    fn radio_buttons_go_under_the_label_and_wrap_when_the_window_is_narrow() {
+        let at = flow(100.0, &[80.0, 80.0, 80.0], 400.0, 24.0, 32.0);
+        assert_eq!(at, vec![(0.0, 1), (104.0, 1), (208.0, 1)]);
+        let at = flow(100.0, &[80.0, 80.0, 80.0], 200.0, 24.0, 32.0);
+        assert_eq!(at, vec![(0.0, 1), (104.0, 1), (0.0, 2)]);
+        // One too wide for any line still gets a line of its own.
+        let at = flow(100.0, &[300.0, 80.0], 200.0, 24.0, 32.0);
+        assert_eq!(at, vec![(0.0, 1), (0.0, 2)]);
     }
 }

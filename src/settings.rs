@@ -1,6 +1,7 @@
 //! The user's choices, saved in %APPDATA%\WireViewTaskbar\settings.json, and "Start with Windows".
 
-use crate::model::{BarColor, SecondLine, Style, TextWeight, ThemeMode};
+use crate::lang::Lang;
+use crate::model::{BarColor, Rgb, SecondLine, Style, TextWeight, ThemeMode};
 use crate::serial::read_string;
 use std::path::PathBuf;
 use windows::core::HSTRING;
@@ -21,11 +22,21 @@ pub struct Settings {
     pub notify: bool,
     /// What the two-line style shows under the highest wire.
     pub second_line: SecondLine,
+    /// The language of menus and windows; None follows Windows.
+    pub language: Option<Lang>,
+    /// The last color picked under Custom, kept while another color is chosen.
+    pub custom: Rgb,
+    /// The color of the imbalance alarm; None is red.
+    pub warning: Option<Rgb>,
+    /// The last warning color picked under Custom, kept while red is chosen.
+    pub warning_custom: Rgb,
+    /// The settings window's size in logical pixels; (0, 0) until it is resized.
+    pub window: (u16, u16),
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power }
+        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: Rgb(0xFF, 0x8C, 0x00), window: (0, 0) }
     }
 }
 
@@ -40,9 +51,28 @@ impl Settings {
     /// Reads the file; anything missing or unknown keeps its default, so this never fails.
     pub fn parse(json: &str) -> Settings {
         let mut s = Settings::default();
+        if let Some(c) = string_value(json, "CustomColor").and_then(parse_hex) {
+            s.custom = c;
+        }
         if let Some(v) = string_value(json, "Color") {
             if let Some(c) = BarColor::ALL.into_iter().find(|c| c.name() == v) {
                 s.color = c;
+            } else if v == "Custom" {
+                s.color = BarColor::Custom(s.custom);
+            }
+        }
+        if let Some(c) = string_value(json, "CustomWarningColor").and_then(parse_hex) {
+            s.warning_custom = c;
+        }
+        if string_value(json, "WarningColor") == Some("Custom") {
+            s.warning = Some(s.warning_custom);
+        }
+        if let Some(v) = string_value(json, "Language") {
+            s.language = Lang::ALL.into_iter().find(|l| l.code() == v);
+        }
+        if let Some((w, h)) = string_value(json, "SettingsWindow").and_then(|v| v.split_once('x')) {
+            if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
+                s.window = (w, h);
             }
         }
         if let Some(v) = string_value(json, "Style") {
@@ -73,17 +103,29 @@ impl Settings {
         s
     }
 
+    /// The color the alarm is shown in.
+    pub fn warning_rgb(&self) -> Rgb {
+        self.warning.unwrap_or(crate::model::RED)
+    }
+
     pub fn to_json(self) -> String {
+        let custom = if let BarColor::Custom(c) = self.color { c } else { self.custom };
         format!(
-            "{{\n  \"Color\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {},\n  \"SecondLine\": \"{}\"\n}}\n",
+            "{{\n  \"Color\": \"{}\",\n  \"CustomColor\": \"{}\",\n  \"WarningColor\": \"{}\",\n  \"CustomWarningColor\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {},\n  \"SecondLine\": \"{}\",\n  \"Language\": \"{}\",\n  \"SettingsWindow\": \"{}x{}\"\n}}\n",
             self.color.name(),
+            hex(custom),
+            if self.warning.is_some() { "Custom" } else { "Red" },
+            hex(self.warning.unwrap_or(self.warning_custom)),
             self.style.name(),
             self.weight.name(),
             self.auto_update,
             self.theme.name(),
             if self.display == 0 { "Main".to_string() } else { format!("Display {}", self.display) },
             self.notify,
-            self.second_line.name()
+            self.second_line.name(),
+            self.language.map_or("System", Lang::code),
+            self.window.0,
+            self.window.1
         )
     }
 
@@ -103,6 +145,20 @@ impl Settings {
             let _ = std::fs::write(p, self.to_json());
         }
     }
+}
+
+/// "#RRGGBB" as a color.
+pub fn parse_hex(s: &str) -> Option<Rgb> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 || !h.is_ascii() {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    Some(Rgb(byte(0)?, byte(2)?, byte(4)?))
+}
+
+pub fn hex(c: Rgb) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2)
 }
 
 /// The string after `"key":`, if there is one.
@@ -169,6 +225,44 @@ mod tests {
     }
 
     #[test]
+    fn language_choice_is_saved() {
+        assert_eq!(Settings::default().language, None); // Windows' language
+        let s = Settings { language: Some(Lang::Nl), ..Settings::default() };
+        assert!(s.to_json().contains("\"Language\": \"nl-NL\""));
+        assert_eq!(Settings::parse(&s.to_json()).language, Some(Lang::Nl));
+        assert_eq!(Settings::parse(&Settings::default().to_json()).language, None);
+        assert_eq!(Settings::parse(r#"{"Language": "xx-YY"}"#).language, None);
+    }
+
+    #[test]
+    fn custom_color_is_saved_and_remembered() {
+        let s = Settings { color: BarColor::Custom(Rgb(0x8E, 0x8C, 0xD8)), custom: Rgb(0x8E, 0x8C, 0xD8), ..Settings::default() };
+        assert!(s.to_json().contains("\"CustomColor\": \"#8E8CD8\""));
+        assert_eq!(Settings::parse(&s.to_json()), s);
+        // Back to blue: the custom color is kept for next time.
+        let blue = Settings { color: BarColor::Blue, ..s };
+        assert_eq!(Settings::parse(&blue.to_json()).custom, Rgb(0x8E, 0x8C, 0xD8));
+        assert_eq!(Settings::parse(r##"{"Color": "Custom", "CustomColor": "#zz0000"}"##).color, BarColor::Custom(Settings::default().custom));
+    }
+
+    #[test]
+    fn settings_window_size_is_saved() {
+        assert_eq!(Settings::default().window, (0, 0)); // not resized yet
+        let s = Settings { window: (700, 560), ..Settings::default() };
+        assert_eq!(Settings::parse(&s.to_json()).window, (700, 560));
+        assert_eq!(Settings::parse(r#"{"SettingsWindow": "big"}"#).window, (0, 0));
+    }
+
+    #[test]
+    fn hex_colors() {
+        assert_eq!(parse_hex("#0078D4"), Some(Rgb(0, 120, 212)));
+        assert_eq!(parse_hex("#0078d4"), Some(Rgb(0, 120, 212)));
+        assert_eq!(parse_hex("0078D4"), None);
+        assert_eq!(parse_hex("#0078D"), None);
+        assert_eq!(hex(Rgb(0, 120, 212)), "#0078D4");
+    }
+
+    #[test]
     fn display_choice_is_saved() {
         assert_eq!(Settings::default().display, 0); // the main display's taskbar
         let s = Settings { display: 2, ..Settings::default() };
@@ -180,12 +274,30 @@ mod tests {
 
     #[test]
     fn defaults() {
-        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power });
+        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: Rgb(0xFF, 0x8C, 0x00), window: (0, 0) });
+    }
+
+    #[test]
+    fn warning_color_is_red_or_a_saved_custom_one() {
+        assert_eq!(Settings::default().warning_rgb(), crate::model::RED);
+        let orange = Rgb(0xFF, 0x8C, 0x00);
+        let s = Settings { warning: Some(Rgb(0xDA, 0x3B, 0x01)), warning_custom: Rgb(0xDA, 0x3B, 0x01), ..Settings::default() };
+        let json = s.to_json();
+        assert!(json.contains("\"WarningColor\": \"Custom\""));
+        assert!(json.contains("\"CustomWarningColor\": \"#DA3B01\""));
+        assert_eq!(Settings::parse(&json), s);
+        assert_eq!(s.warning_rgb(), Rgb(0xDA, 0x3B, 0x01));
+        // Back to red: the custom one is kept for next time.
+        let red = Settings::parse(&Settings { warning: None, ..s }.to_json());
+        assert_eq!((red.warning, red.warning_custom), (None, Rgb(0xDA, 0x3B, 0x01)));
+        // An old file without the keys: red, with orange ready as the custom one.
+        let old = Settings::parse("{ \"Color\": \"Blue\" }");
+        assert_eq!((old.warning, old.warning_custom), (None, orange));
     }
 
     #[test]
     fn round_trips() {
-        let s = Settings { color: BarColor::White, style: Style::Meters, weight: TextWeight::Bold, auto_update: false, theme: ThemeMode::Dark, display: 0, notify: true, second_line: SecondLine::Power };
+        let s = Settings { color: BarColor::White, style: Style::Meters, weight: TextWeight::Bold, auto_update: false, theme: ThemeMode::Dark, ..Settings::default() };
         assert_eq!(Settings::parse(&s.to_json()), s);
         assert!(!Settings::parse(r#"{"AutoUpdate": false}"#).auto_update);
         assert!(Settings::parse(r#"{"Color":"Blue"}"#).auto_update); // on unless turned off
@@ -196,13 +308,13 @@ mod tests {
     #[test]
     fn reads_the_old_apps_file() {
         let s = Settings::parse("{\n  \"Color\": \"White\",\n  \"Style\": \"BarsHighestPower\"\n}");
-        assert_eq!(s, Settings { color: BarColor::White, style: Style::BarsHighestPower, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power });
+        assert_eq!(s, Settings { color: BarColor::White, style: Style::BarsHighestPower, ..Settings::default() });
     }
 
     #[test]
     fn bad_values_reset_only_that_setting() {
         let s = Settings::parse(r#"{"Color":"Purple","Style":"Numbers","TextWeight":99}"#);
-        assert_eq!(s, Settings { color: BarColor::Blue, style: Style::Numbers, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power });
+        assert_eq!(s, Settings { style: Style::Numbers, ..Settings::default() });
         assert_eq!(Settings::parse("{not json"), Settings::default());
         assert_eq!(Settings::parse(""), Settings::default());
     }
