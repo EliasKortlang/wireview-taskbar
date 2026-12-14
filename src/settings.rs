@@ -2,7 +2,7 @@
 
 use crate::lang::Lang;
 use crate::model::{BarColor, Rgb, SecondLine, Style, TextWeight, ThemeMode};
-use crate::serial::read_string;
+use crate::device::serial::read_string;
 use std::path::PathBuf;
 use windows::core::HSTRING;
 use windows::Win32::System::Registry::*;

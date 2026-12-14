@@ -61,8 +61,8 @@ pub fn uninstall() {
     }
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY));
-        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(crate::wireview_app::KEY));
-        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(format!(r"Software\Classes\AppUserModelId\{}", crate::alarm::APP_ID)));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(crate::system::wireview_app::KEY));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(format!(r"Software\Classes\AppUserModelId\{}", crate::ui::alarm::APP_ID)));
     }
     // Windows (search, antivirus) can hold the folder for a moment: delete the file, then the folder, retrying.
     if let Some(file) = Settings::path() {
@@ -81,7 +81,7 @@ pub fn uninstall() {
     if exe.parent() != Some(dir.as_path()) {
         return;
     }
-    let _ = std::fs::remove_file(dir.join(crate::alarm::ICON_FILE));
+    let _ = std::fs::remove_file(dir.join(crate::ui::alarm::ICON_FILE));
     let command = format!(
         "cmd.exe /d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{}\" & rd \"{}\"",
         exe.display(),

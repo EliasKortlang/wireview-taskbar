@@ -77,10 +77,10 @@ pub fn show(title: &str, text: &str) -> windows::core::Result<()> {
 /// Tells Windows the name to show above the notifications, and files this process under APP_ID.
 pub fn register() {
     let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
-    crate::install::set_string(&key, "DisplayName", "WireView Taskbar");
+    crate::system::install::set_string(&key, "DisplayName", "WireView Taskbar");
     if let Some(icon) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(ICON_FILE))) {
-        if icon.exists() || crate::render::save_icon_png(&icon, 96).is_ok() {
-            crate::install::set_string(&key, "IconUri", &icon.to_string_lossy());
+        if icon.exists() || crate::ui::render::save_icon_png(&icon, 96).is_ok() {
+            crate::system::install::set_string(&key, "IconUri", &icon.to_string_lossy());
         }
     }
     unsafe {

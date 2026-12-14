@@ -1,7 +1,7 @@
 //! The right-click menu's contents and what each choice does.
 
-use crate::popup::{self, Item};
-use crate::widget::with_app;
+use crate::ui::popup::{self, Item};
+use crate::ui::widget::with_app;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -57,11 +57,11 @@ pub fn show(hwnd: HWND) {
         app.menu_open = false;
         app.update_placement();
         if picked == Some(ID_CHECK_UPDATES) {
-            app.check_for_updates(crate::widget::Asked::FromMenu);
+            app.check_for_updates(crate::ui::widget::Asked::FromMenu);
         }
     });
     if picked == Some(ID_SETTINGS) {
-        crate::settings_window::open();
+        crate::ui::settings_window::open();
     }
 }
 

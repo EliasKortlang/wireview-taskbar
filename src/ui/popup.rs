@@ -3,8 +3,8 @@
 //! dark edge, centred on the mouse above the taskbar. Arrow keys, Enter and Esc work.
 
 use crate::model::{px, Rect, Rgb, WHITE};
-use crate::render::{color, Align, Canvas, ICON_FONT, TEXT_FONT};
-use crate::win;
+use crate::ui::render::{color, Align, Canvas, ICON_FONT, TEXT_FONT};
+use crate::system::win;
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;

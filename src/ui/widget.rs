@@ -2,9 +2,11 @@
 
 use crate::device::{ReadResult, Reader, ReadingState, IMBALANCE_BIT};
 use crate::model::*;
-use crate::render::{color, Align, Canvas, TEXT_FONT};
+use crate::ui::render::{color, Align, Canvas, TEXT_FONT};
 use crate::settings::Settings;
-use crate::{menu, serial, tooltip, win};
+use crate::device::serial;
+use crate::system::win;
+use crate::ui::{menu, tooltip};
 use std::cell::RefCell;
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -66,7 +68,7 @@ pub struct App {
     tray_cache: Option<(HWND, Rect, Option<i32>, std::time::Instant)>,
     /// The last minute of readings, for the graph in the hover box.
     history: std::collections::VecDeque<Option<[f64; 6]>>,
-    alarm: crate::alarm::Watch,
+    alarm: crate::ui::alarm::Watch,
 }
 
 thread_local! {
@@ -100,7 +102,7 @@ pub fn run(demo_imbalance: bool) {
     unsafe {
         // UI Automation (the clock on other displays' taskbars) and notifications need COM here.
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-        crate::alarm::register();
+        crate::ui::alarm::register();
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -113,7 +115,7 @@ pub fn run(demo_imbalance: bool) {
         };
         RegisterClassExW(&class);
         tooltip::register(instance.into());
-        crate::popup::register();
+        crate::ui::popup::register();
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             w!("WireViewTaskbar"),
@@ -232,7 +234,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     SetTimer(hwnd, TIMER_AUTO_UPDATE, AUTO_UPDATE_EVERY_MS, None);
                     with_app(|app| {
                         // Only the installed copy updates itself; a copy run from elsewhere is left alone.
-                        if app.settings.auto_update && crate::install::is_installed_copy() {
+                        if app.settings.auto_update && crate::system::install::is_installed_copy() {
                             app.check_for_updates(Asked::No);
                         }
                     });
@@ -244,13 +246,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_UPDATE_CHECKED => {
-            let (check, asked) = *Box::from_raw(lparam.0 as *mut (crate::update::Check, Asked));
+            let (check, asked) = *Box::from_raw(lparam.0 as *mut (crate::system::update::Check, Asked));
             with_app(|app| app.update_checked(check, asked));
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
             with_app(|app| app.hide_tip());
-            crate::wireview_app::open(hwnd);
+            crate::system::wireview_app::open(hwnd);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -322,8 +324,8 @@ impl App {
         let alarm = self.state.frame.is_some() && self.state.imbalance;
         if self.alarm.update(alarm, std::time::Instant::now()) && self.settings.notify {
             if let Some(f) = &self.state.frame {
-                let (title, text) = crate::alarm::message(f, &self.separator);
-                let _ = crate::alarm::show(&title, &text);
+                let (title, text) = crate::ui::alarm::message(f, &self.separator);
+                let _ = crate::ui::alarm::show(&title, &text);
             }
         }
         self.render();
@@ -347,8 +349,8 @@ impl App {
     }
 
     /// The last minute as a graph, for the status dot, which shows no numbers of its own.
-    fn graph(&self) -> Option<crate::tooltip::Graph> {
-        (self.settings.style == Style::Dot && self.state.frame.is_some()).then(|| crate::tooltip::Graph {
+    fn graph(&self) -> Option<crate::ui::tooltip::Graph> {
+        (self.settings.style == Style::Dot && self.state.frame.is_some()).then(|| crate::ui::tooltip::Graph {
             history: self.history.iter().copied().collect(),
             color: bar_color(self.settings.color, false, true, self.theme, RED),
             imbalance: self.state.imbalance,
@@ -403,16 +405,16 @@ impl App {
         }
         let target = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let result = Box::into_raw(Box::new((crate::update::check(), asked)));
+            let result = Box::into_raw(Box::new((crate::system::update::check(), asked)));
             if unsafe { PostMessageW(HWND(target as *mut _), WM_UPDATE_CHECKED, WPARAM(0), LPARAM(result as isize)) }.is_err() {
                 drop(unsafe { Box::from_raw(result) });
             }
         });
-        crate::settings_window::refresh();
+        crate::ui::settings_window::refresh();
     }
 
-    fn update_checked(&mut self, check: crate::update::Check, asked: Asked) {
-        use crate::update::Check;
+    fn update_checked(&mut self, check: crate::system::update::Check, asked: Asked) {
+        use crate::system::update::Check;
         self.checking = false;
         // Asked from the widget's menu: the answer in the hover box. The settings window shows it itself.
         let manual = asked == Asked::FromMenu;
@@ -437,7 +439,7 @@ impl App {
                 // Downloading takes a moment: off this thread. The new setup closes this widget when it runs.
                 let target = self.hwnd.0 as isize;
                 std::thread::spawn(move || {
-                    if let Err(why) = crate::update::install(&release) {
+                    if let Err(why) = crate::system::update::install(&release) {
                         let result = Box::into_raw(Box::new((Check::Failed(why), asked.or_menu())));
                         if unsafe { PostMessageW(HWND(target as *mut _), WM_UPDATE_CHECKED, WPARAM(0), LPARAM(result as isize)) }.is_err() {
                             drop(unsafe { Box::from_raw(result) });
@@ -446,7 +448,7 @@ impl App {
                 });
             }
         }
-        crate::settings_window::refresh();
+        crate::ui::settings_window::refresh();
     }
 
     pub fn hide_tip(&mut self) {
@@ -570,7 +572,7 @@ impl App {
         if self.canvas.end().is_ok() {
             self.canvas.present(self.hwnd, bounds.left, bounds.top);
         }
-        crate::settings_window::refresh();
+        crate::ui::settings_window::refresh();
     }
 
 }

@@ -1,23 +1,11 @@
 #![windows_subsystem = "windows"]
 
-mod alarm;
-mod color_picker;
 mod device;
-mod install;
 mod lang;
-mod menu;
 mod model;
-mod popup;
-mod render;
-mod serial;
 mod settings;
-mod settings_window;
-mod setup;
-mod tooltip;
-mod update;
-mod widget;
-mod win;
-mod wireview_app;
+mod system;
+mod ui;
 
 use device::{ReadResult, Reader};
 use windows::core::w;
@@ -31,17 +19,17 @@ fn main() {
         probe();
         return;
     }
-    if setup::is_setup() && (args.len() == 1 || args.iter().any(|a| a == "--update")) {
-        setup::run(args.iter().any(|a| a == "--update"));
+    if system::setup::is_setup() && (args.len() == 1 || args.iter().any(|a| a == "--update")) {
+        system::setup::run(args.iter().any(|a| a == "--update"));
         return;
     }
     if args.iter().any(|a| a == "--uninstall") {
-        install::uninstall();
+        system::install::uninstall();
         return;
     }
     // Started by setup after copying this exe into place: register, then run as usual.
     if args.iter().any(|a| a == "--installed") {
-        install::register(args.iter().any(|a| a == "--autostart"));
+        system::install::register(args.iter().any(|a| a == "--autostart"));
     }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -50,7 +38,7 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
-        widget::run(args.iter().any(|a| a == "--demo-imbalance"));
+        ui::widget::run(args.iter().any(|a| a == "--demo-imbalance"));
     }
 }
 
@@ -59,7 +47,7 @@ fn probe() {
     unsafe {
         let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
-    let mut reader = Reader::new(serial::SystemPorts);
+    let mut reader = Reader::new(device::serial::SystemPorts);
     for _ in 0..5 {
         match reader.read_once() {
             ReadResult::Ok(f) => println!("amps {:?}  total {:.1} W  fault 0x{:04X}", f.current_a, f.total_w, f.fault),

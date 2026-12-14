@@ -2,15 +2,15 @@
 //! accent color. Every change applies at once; there is no OK button. It can be resized; the cards
 //! stretch with it and the page scrolls.
 
-use crate::color_picker::{For, Picker};
+use crate::ui::color_picker::{For, Picker};
 use crate::lang::{fill, Lang};
 use crate::model::*;
-use crate::popup::Item;
-use crate::render::{color, Align, Canvas, ICON_FONT, TEXT_FONT};
+use crate::ui::popup::Item;
+use crate::ui::render::{color, Align, Canvas, ICON_FONT, TEXT_FONT};
 use crate::settings::{autostart_enabled, set_autostart, Settings};
-use crate::setup::palette;
-use crate::widget::{paint, with_app};
-use crate::win;
+use crate::system::setup::palette;
+use crate::ui::widget::{paint, with_app};
+use crate::system::win;
 use std::cell::RefCell;
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::*;
@@ -165,7 +165,7 @@ fn displays() -> Vec<(u8, String)> {
 }
 
 fn app_path() -> Option<String> {
-    crate::wireview_app::known().map(|p| p.to_string_lossy().into_owned())
+    crate::system::wireview_app::known().map(|p| p.to_string_lossy().into_owned())
 }
 
 /// Opens the window, or brings it to the front if it's already open.
@@ -237,7 +237,7 @@ pub fn open() {
         with(|w| w.place());
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        crate::wireview_app::search_in_background(hwnd, WM_APP_FOUND);
+        crate::system::wireview_app::search_in_background(hwnd, WM_APP_FOUND);
     }
 }
 
@@ -484,13 +484,13 @@ fn act(hwnd: HWND, hit: Hit) {
     match hit {
         Hit::Autostart => set_autostart(!autostart_enabled()),
         Hit::TestAlarm => {
-            let _ = crate::alarm::show(t.test_title, t.test_text);
+            let _ = crate::ui::alarm::show(t.test_title, t.test_text);
         }
         Hit::CheckNow => {
-            with_app(|app| app.check_for_updates(crate::widget::Asked::FromSettings));
+            with_app(|app| app.check_for_updates(crate::ui::widget::Asked::FromSettings));
         }
         Hit::Browse => {
-            if crate::wireview_app::choose(hwnd) {
+            if crate::system::wireview_app::choose(hwnd) {
                 with(|w| w.app_path = app_path());
             }
         }
@@ -598,7 +598,7 @@ fn change(f: impl FnOnce(&mut Settings)) {
 fn drop_down(hwnd: HWND, hit: Hit, items: Vec<Item>) -> Option<u32> {
     let (rect, scale) = with(|w| w.screen_rect(hit).map(|r| (r, w.scale))).flatten()?;
     let theme = with_app(|app| app.ui_theme())?;
-    crate::popup::track_list(hwnd, items, scale, theme.dark, theme.accent, rect)
+    crate::ui::popup::track_list(hwnd, items, scale, theme.dark, theme.accent, rect)
 }
 
 /// The color a new `target` color must not look like (besides grey): the other signal.

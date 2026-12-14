@@ -1,5 +1,7 @@
 //! Talking to the WireView Pro II over its USB serial port.
 
+pub mod serial;
+
 use std::time::Duration;
 
 /// One reading: the 100-byte sensor block the device returns for command 0x04.

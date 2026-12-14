@@ -1,8 +1,8 @@
 //! The hover box, drawn like Windows 11's: rounded, soft shadow, in the taskbar's light or dark mode.
 
 use crate::model::{graph_lines, graph_top, hover_anchor_x, hover_bar_heights, number, px, Rect, Rgb, RED};
-use crate::render::{color, Align, Canvas, TEXT_FONT};
-use crate::win;
+use crate::ui::render::{color, Align, Canvas, TEXT_FONT};
+use crate::system::win;
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;

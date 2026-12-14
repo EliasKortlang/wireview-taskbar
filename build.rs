@@ -1,11 +1,11 @@
-//! Puts the icon, the manifest and the version info (res/app.rc) into the program, using the resource
+//! Puts the icon, the manifest and the version info (assets/app.rc) into the program, using the resource
 //! tools from the Windows SDK and Visual Studio Build Tools. Without them it still builds, just plainer.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    compile_resources("res/app.rc");
+    compile_resources("assets/app.rc");
 }
 
 fn compile_resources(rc_file: &str) {

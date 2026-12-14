@@ -69,12 +69,12 @@ fn bring_to_front(window: HWND) {
 }
 
 fn remember(path: &Path) {
-    crate::install::set_string(KEY, VALUE, &path.to_string_lossy());
+    crate::system::install::set_string(KEY, VALUE, &path.to_string_lossy());
 }
 
 /// Where the app is, if it was found or chosen before and is still there.
 pub fn known() -> Option<PathBuf> {
-    crate::serial::read_string(HKEY_CURRENT_USER, KEY, VALUE).map(PathBuf::from).filter(|p| p.is_file())
+    crate::device::serial::read_string(HKEY_CURRENT_USER, KEY, VALUE).map(PathBuf::from).filter(|p| p.is_file())
 }
 
 /// Lets the user pick the app with a file dialog, and remembers it.

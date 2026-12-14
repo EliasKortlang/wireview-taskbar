@@ -1,10 +1,10 @@
 //! Setup: this same exe, named WireViewTaskbar-Setup.exe, shows a Windows 11 style dialog and installs
 //! itself for the current user (no administrator rights), then starts the installed copy.
 
-use crate::install;
+use crate::system::install;
 use crate::model::{px, Rgb, Theme, INK, WHITE};
-use crate::render::{color, Align, Canvas, ICON_FONT, TEXT_FONT};
-use crate::win;
+use crate::ui::render::{color, Align, Canvas, ICON_FONT, TEXT_FONT};
+use crate::system::win;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::core::{w, HSTRING, PWSTR};
@@ -87,7 +87,7 @@ pub fn run(silent: bool) {
     crate::lang::set(crate::settings::Settings::load().language);
     let updating = installed_exe().is_some_and(|p| p.exists());
     // A first install starts with Windows; an update keeps what was chosen.
-    let autostart = !updating || crate::serial::read_string(HKEY_CURRENT_USER_RUN.0, HKEY_CURRENT_USER_RUN.1, "WireViewTaskbar").is_some();
+    let autostart = !updating || crate::device::serial::read_string(HKEY_CURRENT_USER_RUN.0, HKEY_CURRENT_USER_RUN.1, "WireViewTaskbar").is_some();
     if silent {
         let _ = install(autostart);
         return;

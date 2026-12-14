@@ -823,7 +823,7 @@ mod tests {
         let images: Vec<Vec<u8>> = sizes
             .iter()
             .map(|&n| {
-                let px = crate::render::icon_pixels(n);
+                let px = crate::ui::render::icon_pixels(n);
                 // A 32-bit DIB: header (height counted twice for the mask), pixels bottom-up, empty AND mask.
                 let mut d = Vec::new();
                 for v in [40u32, n as u32, 2 * n as u32] {
