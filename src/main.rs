@@ -1,0 +1,49 @@
+#![windows_subsystem = "windows"]
+
+mod device;
+mod menu;
+mod model;
+mod render;
+mod serial;
+mod settings;
+mod tooltip;
+mod widget;
+mod win;
+
+use device::{ReadResult, Reader};
+use windows::core::w;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--probe") {
+        probe();
+        return;
+    }
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // One widget at a time.
+        let _mutex = CreateMutexW(None, true, w!("Local\\WireViewTaskbar"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        widget::run(args.iter().any(|a| a == "--demo-imbalance"));
+    }
+}
+
+/// `--probe`: print five readings to the console that started us.
+fn probe() {
+    unsafe {
+        let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    }
+    let mut reader = Reader::new(serial::SystemPorts);
+    for _ in 0..5 {
+        match reader.read_once() {
+            ReadResult::Ok(f) => println!("amps {:?}  total {:.1} W  fault 0x{:04X}", f.current_a, f.total_w, f.fault),
+            other => println!("{other:?}"),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}

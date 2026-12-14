@@ -1,0 +1,368 @@
+//! What the widget shows and where: choices, colors, sizes, labels and placement rules.
+
+use crate::device::Frame;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarColor {
+    Blue,
+    White,
+}
+
+/// The four looks. BarsHighest is the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    /// Six bars plus the highest wire's current.
+    BarsHighest,
+    /// The six values as numbers in two rows of three.
+    Numbers,
+    /// Six stacked horizontal meters plus the highest wire's current.
+    Meters,
+    /// Six bars plus the highest wire's current and the total power.
+    BarsHighestPower,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextWeight {
+    Regular,
+    Semibold,
+    Bold,
+}
+
+impl BarColor {
+    pub const ALL: [BarColor; 2] = [BarColor::Blue, BarColor::White];
+    pub fn name(self) -> &'static str {
+        match self {
+            BarColor::Blue => "Blue",
+            BarColor::White => "White",
+        }
+    }
+}
+
+impl Style {
+    pub const ALL: [Style; 4] = [Style::BarsHighest, Style::Numbers, Style::Meters, Style::BarsHighestPower];
+    pub fn name(self) -> &'static str {
+        match self {
+            Style::BarsHighest => "BarsHighest",
+            Style::Numbers => "Numbers",
+            Style::Meters => "Meters",
+            Style::BarsHighestPower => "BarsHighestPower",
+        }
+    }
+    pub fn menu_name(self) -> &'static str {
+        match self {
+            Style::BarsHighest => "Bars + highest wire",
+            Style::Numbers => "Numbers only",
+            Style::Meters => "Stacked meters",
+            Style::BarsHighestPower => "Bars + highest wire + power",
+        }
+    }
+    /// Size in logical pixels (96 DPI).
+    pub fn logical_size(self) -> (i32, i32) {
+        match self {
+            Style::Numbers => (76, HEIGHT),
+            Style::Meters => (96, HEIGHT),
+            _ => (100, HEIGHT),
+        }
+    }
+}
+
+impl TextWeight {
+    /// Menu order: the default first.
+    pub const MENU_ORDER: [TextWeight; 3] = [TextWeight::Semibold, TextWeight::Regular, TextWeight::Bold];
+    pub fn name(self) -> &'static str {
+        match self {
+            TextWeight::Regular => "Regular",
+            TextWeight::Semibold => "Semibold",
+            TextWeight::Bold => "Bold",
+        }
+    }
+    /// DirectWrite font weight.
+    pub fn value(self) -> i32 {
+        match self {
+            TextWeight::Regular => 400,
+            TextWeight::Semibold => 600,
+            TextWeight::Bold => 700,
+        }
+    }
+}
+
+pub const HEIGHT: i32 = 40;
+
+// ---- colors ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+pub const BLUE: Rgb = Rgb(14, 165, 224);
+pub const RED: Rgb = Rgb(232, 46, 46);
+pub const GREY: Rgb = Rgb(128, 128, 128);
+pub const WHITE: Rgb = Rgb(255, 255, 255);
+
+/// Bar color: red on the imbalance alarm, grey without a reading, otherwise the user's choice.
+pub fn bar_color(choice: BarColor, imbalance: bool, has_data: bool) -> Rgb {
+    if !has_data {
+        GREY
+    } else if imbalance {
+        RED
+    } else if choice == BarColor::White {
+        WHITE
+    } else {
+        BLUE
+    }
+}
+
+/// Text color: white like the device's screen, red on the alarm, grey without a reading.
+pub fn text_color(imbalance: bool, has_data: bool) -> Rgb {
+    if !has_data {
+        GREY
+    } else if imbalance {
+        RED
+    } else {
+        WHITE
+    }
+}
+
+// ---- bars and labels ----
+
+/// Current that fills a bar, the same scale as the official app.
+pub const FULL_SCALE_A: f64 = 10.0;
+
+/// Length in pixels for a current; never below `min` so an idle wire still shows a stub.
+pub fn bar_length(current_a: f64, max: i32, min: i32) -> i32 {
+    let fraction = (current_a / FULL_SCALE_A).clamp(0.0, 1.0);
+    ((fraction * max as f64).round() as i32).max(min)
+}
+
+/// Index of the wire carrying the most current (the first one on a tie).
+pub fn highest_index(currents: &[f64; 6]) -> usize {
+    let mut best = 0;
+    for i in 1..6 {
+        if currents[i] > currents[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+/// A number with `decimals` places and the user's decimal separator ("0,7").
+pub fn number(value: f64, decimals: usize, separator: &str) -> String {
+    let s = format!("{:.*}", decimals, value);
+    if separator == "." { s } else { s.replace('.', separator) }
+}
+
+pub fn amps_label(current_a: Option<f64>, sep: &str) -> String {
+    current_a.map_or("—".into(), |a| format!("{} A", number(a, 1, sep)))
+}
+
+pub fn watts_label(watts: Option<f64>, sep: &str) -> String {
+    watts.map_or("—".into(), |w| format!("{} W", number(w, 0, sep)))
+}
+
+/// Amps without unit, to fit in the numbers grid ("0,7").
+pub fn short_label(current_a: Option<f64>, sep: &str) -> String {
+    current_a.map_or("—".into(), |a| number(a, 1, sep))
+}
+
+/// The hover text: the alarm, every wire's current and voltage, total power and temperatures.
+pub fn tooltip_lines(frame: Option<&Frame>, imbalance: bool, sep: &str) -> Vec<String> {
+    let Some(f) = frame else {
+        return vec!["WireView Pro II: not found or port busy".into()];
+    };
+    let mut lines = Vec::new();
+    if imbalance {
+        lines.push("CURRENT IMBALANCE (WireView alarm)".into());
+    }
+    for i in 0..6 {
+        lines.push(format!("Wire {}: {} A  {} V", i + 1, number(f.current_a[i], 2, sep), number(f.voltage_v[i], 2, sep)));
+    }
+    lines.push(format!("Total: {} W", number(f.total_w, 1, sep)));
+    lines.push(format!("Temp in/out: {} / {} °C", number(f.temps_c[0], 1, sep), number(f.temps_c[1], 1, sep)));
+    // Unplugged external probes read -100 °C; anything outside this range is not a real probe.
+    for i in 2..4 {
+        let t = f.temps_c[i];
+        if t > -50.0 && t < 150.0 {
+            lines.push(format!("Ext {}: {} °C", i - 1, number(t, 1, sep)));
+        }
+    }
+    lines
+}
+
+// ---- whole-pixel layout ----
+
+/// Logical pixels to device pixels, rounded half away from zero.
+pub fn px(logical: f32, scale: f32) -> i32 {
+    (logical * scale).round() as i32
+}
+
+/// `count` positions with one equal whole-pixel pitch, so repeated shapes keep equal gaps at any scale.
+pub fn steps(start: f32, pitch: f32, count: usize, scale: f32) -> Vec<i32> {
+    let (s, p) = (px(start, scale), px(pitch, scale));
+    (0..count as i32).map(|i| s + i * p).collect()
+}
+
+// ---- placement ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+    fn intersect(&self, o: &Rect) -> Rect {
+        let r = Rect {
+            left: self.left.max(o.left),
+            top: self.top.max(o.top),
+            right: self.right.min(o.right),
+            bottom: self.bottom.min(o.bottom),
+        };
+        if r.right <= r.left || r.bottom <= r.top { Rect::default() } else { r }
+    }
+}
+
+/// Gap between the widget and the tray area, in pixels.
+pub const TRAY_GAP: i32 = 8;
+
+/// Where the widget goes: right edge just left of the tray, centred in the taskbar's height. None when
+/// the taskbar is vertical, mostly off-screen (auto-hidden), or there's no room.
+pub fn place(taskbar: Rect, tray: Rect, size: (i32, i32), monitor: Rect) -> Option<Rect> {
+    if taskbar.width() <= taskbar.height() {
+        return None;
+    }
+    if taskbar.intersect(&monitor).height() < taskbar.height() / 2 {
+        return None;
+    }
+    let (w, h) = size;
+    let x = tray.left - TRAY_GAP - w;
+    let y = taskbar.top + (taskbar.height() - h) / 2;
+    if x < taskbar.left || h > taskbar.height() {
+        return None;
+    }
+    Some(Rect { left: x, top: y, right: x + w, bottom: y + h })
+}
+
+pub fn covers(window: Rect, monitor: Rect) -> bool {
+    window.left <= monitor.left && window.top <= monitor.top && window.right >= monitor.right && window.bottom >= monitor.bottom
+}
+
+/// Whether to get out of the way of a full-screen app. Uses Windows' own verdict
+/// (2 full-screen app, 3 Direct3D full screen, 4 presentation mode), but only when the window in front
+/// is on the taskbar's screen and covers it: the verdict is system-wide, so a full-screen video on
+/// another screen must not hide the widget. Without a verdict, covering the screen is enough.
+pub fn hide_for_fullscreen(notification_state: Option<i32>, on_taskbar_monitor: bool, covers_monitor: bool) -> bool {
+    if !on_taskbar_monitor || !covers_monitor {
+        return false;
+    }
+    notification_state.map_or(true, |q| matches!(q, 2 | 3 | 4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::tests::frame_bytes;
+
+    #[test]
+    fn bar_scales_to_ten_amps_with_a_minimum_stub() {
+        assert_eq!(bar_length(5.0, 32, 2), 16);
+        assert_eq!(bar_length(10.0, 32, 2), 32);
+        assert_eq!(bar_length(15.0, 32, 2), 32);
+        assert_eq!(bar_length(0.0, 32, 2), 2);
+        assert_eq!(bar_length(-1.0, 32, 2), 2);
+    }
+
+    #[test]
+    fn highest_takes_the_first_on_a_tie() {
+        assert_eq!(highest_index(&[1.0, 3.0, 3.0, 0.0, 2.0, 1.0]), 1);
+    }
+
+    #[test]
+    fn labels_use_the_users_decimal_separator() {
+        assert_eq!(amps_label(Some(7.94), ","), "7,9 A");
+        assert_eq!(amps_label(Some(7.94), "."), "7.9 A");
+        assert_eq!(watts_label(Some(456.4), ","), "456 W");
+        assert_eq!(short_label(Some(0.66), ","), "0,7");
+        assert_eq!(amps_label(None, ","), "—");
+        assert_eq!(watts_label(None, ","), "—");
+    }
+
+    #[test]
+    fn colors() {
+        assert_eq!(bar_color(BarColor::Blue, false, true), BLUE);
+        assert_eq!(bar_color(BarColor::White, false, true), WHITE);
+        assert_eq!(bar_color(BarColor::White, true, true), RED);
+        assert_eq!(bar_color(BarColor::Blue, true, false), GREY);
+        assert_eq!(text_color(false, true), WHITE);
+        assert_eq!(text_color(true, true), RED);
+        assert_eq!(text_color(true, false), GREY);
+    }
+
+    #[test]
+    fn style_sizes_and_names() {
+        assert_eq!(Style::Numbers.logical_size(), (76, 40));
+        assert_eq!(Style::Meters.logical_size(), (96, 40));
+        assert_eq!(Style::BarsHighest.logical_size(), (100, 40));
+        assert_eq!(Style::BarsHighestPower.menu_name(), "Bars + highest wire + power");
+        assert_eq!(TextWeight::MENU_ORDER[0], TextWeight::Semibold);
+    }
+
+    #[test]
+    fn steps_have_equal_gaps_at_125_percent() {
+        let xs = steps(2.0, 9.0, 6, 1.25);
+        let gaps: Vec<i32> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.iter().all(|g| *g == gaps[0]), "{gaps:?}");
+        assert_eq!(px(11.5, 1.25), 14);
+    }
+
+    const MONITOR: Rect = Rect { left: 0, top: 0, right: 2560, bottom: 1440 };
+    const TASKBAR: Rect = Rect { left: 0, top: 1380, right: 2560, bottom: 1440 };
+    const TRAY: Rect = Rect { left: 2100, top: 1380, right: 2560, bottom: 1440 };
+
+    #[test]
+    fn placed_left_of_the_tray_and_centred() {
+        let r = place(TASKBAR, TRAY, (125, 50), MONITOR).unwrap();
+        assert_eq!(r, Rect { left: 2100 - 8 - 125, top: 1385, right: 2092, bottom: 1435 });
+    }
+
+    #[test]
+    fn not_placed_on_vertical_hidden_or_full_taskbar() {
+        let vertical = Rect { left: 0, top: 0, right: 60, bottom: 1440 };
+        assert!(place(vertical, TRAY, (125, 50), MONITOR).is_none());
+        let hidden = Rect { left: 0, top: 1438, right: 2560, bottom: 1498 };
+        assert!(place(hidden, TRAY, (125, 50), MONITOR).is_none());
+        let crowded = Rect { left: 50, ..TRAY };
+        assert!(place(TASKBAR, crowded, (125, 50), MONITOR).is_none());
+    }
+
+    #[test]
+    fn fullscreen_rules() {
+        assert!(hide_for_fullscreen(Some(2), true, true));
+        assert!(hide_for_fullscreen(Some(3), true, true));
+        assert!(!hide_for_fullscreen(Some(5), true, true)); // maximized, not full screen
+        assert!(!hide_for_fullscreen(Some(2), false, true)); // other screen
+        assert!(!hide_for_fullscreen(Some(2), true, false)); // small window in front
+        assert!(hide_for_fullscreen(None, true, true));
+        assert!(covers(MONITOR, MONITOR));
+        assert!(!covers(Rect { bottom: 1380, ..MONITOR }, MONITOR));
+    }
+
+    #[test]
+    fn tooltip_lists_wires_power_and_real_probes() {
+        let f = Frame::parse(&frame_bytes([0.6, 0.9, 1.2, 0.8, 1.0, 0.7], 0)).unwrap();
+        let lines = tooltip_lines(Some(&f), false, ",");
+        assert_eq!(lines[0], "Wire 1: 0,60 A  12,00 V");
+        assert_eq!(lines[6], "Total: 62,4 W");
+        assert_eq!(lines[7], "Temp in/out: 25,3 / 30,1 °C");
+        assert_eq!(lines.len(), 8); // the unplugged probes are left out
+        let alarm = tooltip_lines(Some(&f), true, ",");
+        assert_eq!(alarm[0], "CURRENT IMBALANCE (WireView alarm)");
+        assert_eq!(tooltip_lines(None, false, ","), vec!["WireView Pro II: not found or port busy"]);
+    }
+}

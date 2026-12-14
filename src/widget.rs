@@ -1,0 +1,417 @@
+//! The widget: a see-through window just left of the tray, its timers, and its reactions.
+
+use crate::device::{ReadResult, Reader, ReadingState, IMBALANCE_BIT};
+use crate::model::*;
+use crate::render::{color, Align, Canvas, TEXT_FONT};
+use crate::settings::Settings;
+use crate::{menu, serial, tooltip, win};
+use std::cell::RefCell;
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_READING: u32 = WM_APP + 1;
+const WM_MOUSEHOVER: u32 = 0x02A1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_LAYOUT: usize = 1;
+const TIMER_FOLLOW_UP: usize = 2;
+
+// Layout in logical pixels.
+const BAR_PITCH: f32 = 9.0;
+const BAR_WIDTH: f32 = 6.0;
+const BAR_TOP: f32 = 4.0;
+const BAR_MAX: f32 = 32.0;
+const BAR_MIN: f32 = 2.0;
+const TEXT_LEFT: f32 = 58.0;
+const METER_LEFT: f32 = 2.0;
+const METER_WIDTH: f32 = 50.0;
+const METER_HEIGHT: f32 = 4.0;
+const METER_PITCH: f32 = 6.0;
+const NUMBER_COLUMN: f32 = 25.0;
+
+pub struct App {
+    pub hwnd: HWND,
+    canvas: Canvas,
+    pub settings: Settings,
+    pub state: ReadingState,
+    demo_imbalance: bool,
+    pub scale: f32,
+    bounds: Option<Rect>,
+    shown: bool,
+    pub menu_open: bool,
+    tracking_mouse: bool,
+    pub separator: String,
+    pub tip: Option<tooltip::Tip>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the app if it isn't already busy (callbacks can arrive while the menu is open).
+pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
+}
+
+pub fn run(demo_imbalance: bool) {
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: w!("WireViewTaskbar"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        tooltip::register(instance.into());
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            w!("WireViewTaskbar"),
+            w!("WireView Taskbar"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            instance,
+            None,
+        ) else {
+            return;
+        };
+        let Ok(canvas) = Canvas::new() else { return };
+        APP.with(|a| {
+            *a.borrow_mut() = Some(App {
+                hwnd,
+                canvas,
+                settings: Settings::load(),
+                state: ReadingState::default(),
+                demo_imbalance,
+                scale: 1.0,
+                bounds: None,
+                shown: false,
+                menu_open: false,
+                tracking_mouse: false,
+                separator: win::decimal_separator(),
+                tip: tooltip::Tip::new(instance.into()),
+            })
+        });
+
+        SetTimer(hwnd, TIMER_LAYOUT, 250, None);
+        // Clicking the taskbar brings it in front of the widget: react to that at once, and to any
+        // change in window order, instead of waiting for the next check. Waiting shows as a blink.
+        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
+        SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, None, Some(on_reorder), 0, 0, WINEVENT_OUTOFCONTEXT);
+        with_app(|app| app.update_placement());
+        start_reader(hwnd);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Reads once a second on its own thread (a read can take a moment) and hands each result to the window.
+fn start_reader(hwnd: HWND) {
+    let target = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let mut reader = Reader::new(serial::SystemPorts);
+        loop {
+            let started = std::time::Instant::now();
+            let result = Box::new(reader.read_once());
+            let ptr = Box::into_raw(result);
+            let posted = unsafe { PostMessageW(HWND(target as *mut _), WM_READING, WPARAM(0), LPARAM(ptr as isize)) };
+            if posted.is_err() {
+                drop(unsafe { Box::from_raw(ptr) });
+                return;
+            }
+            let wait = std::time::Duration::from_secs(1).saturating_sub(started.elapsed());
+            std::thread::sleep(wait);
+        }
+    });
+}
+
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    with_app(|app| {
+        app.update_placement();
+        // Explorer may raise itself again a moment later.
+        SetTimer(app.hwnd, TIMER_FOLLOW_UP, 150, None);
+    });
+}
+
+unsafe extern "system" fn on_reorder(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    with_app(|app| {
+        if app.shown && !app.menu_open && win::is_above(win::find("Shell_TrayWnd"), app.hwnd) {
+            app.update_placement();
+        }
+    });
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_READING => {
+            let result = *Box::from_raw(lparam.0 as *mut ReadResult);
+            with_app(|app| app.apply(result));
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_FOLLOW_UP {
+                let _ = KillTimer(hwnd, TIMER_FOLLOW_UP);
+            }
+            with_app(|app| app.update_placement());
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            with_app(|app| {
+                if !app.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_HOVER | TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 400,
+                    };
+                    app.tracking_mouse = TrackMouseEvent(&mut tme).is_ok();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEHOVER => {
+            with_app(|app| app.show_tip());
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_mouse = false;
+                if let Some(tip) = &mut app.tip {
+                    tip.hide_mut();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            menu::show(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+impl App {
+    fn apply(&mut self, result: ReadResult) {
+        let result = match result {
+            ReadResult::Ok(mut f) if self.demo_imbalance => {
+                f.fault |= IMBALANCE_BIT;
+                ReadResult::Ok(f)
+            }
+            other => other,
+        };
+        self.state.apply(result);
+        self.render();
+        if let Some(tip) = &mut self.tip {
+            if tip.visible() {
+                let lines = tooltip_lines(self.state.frame.as_ref(), self.state.imbalance, &self.separator);
+                tip.update(&lines, self.scale);
+            }
+        }
+    }
+
+    fn show_tip(&mut self) {
+        let Some(bounds) = self.bounds else { return };
+        if self.menu_open || !self.shown {
+            return;
+        }
+        let lines = tooltip_lines(self.state.frame.as_ref(), self.state.imbalance, &self.separator);
+        if let Some(tip) = &mut self.tip {
+            tip.show(&lines, self.scale, bounds, self.hwnd);
+        }
+    }
+
+    pub fn hide_tip(&mut self) {
+        if let Some(tip) = &mut self.tip {
+            tip.hide_mut();
+        }
+    }
+
+    pub fn change(&mut self, settings: Settings) {
+        let resized = settings.style != self.settings.style;
+        self.settings = settings;
+        self.settings.save();
+        if resized {
+            self.bounds = None; // a different size: place it again
+            self.update_placement();
+        } else {
+            self.render();
+        }
+    }
+
+    fn size(&self) -> (i32, i32) {
+        let (w, h) = self.settings.style.logical_size();
+        (px(w as f32, self.scale), px(h as f32, self.scale))
+    }
+
+    pub fn update_placement(&mut self) {
+        let taskbar = win::find("Shell_TrayWnd");
+        let tray = win::find_child(taskbar, "TrayNotifyWnd");
+        let monitor = win::monitor_of(taskbar);
+        let mut target = None;
+        if let (Some(tb), Some(tr), Some(mon)) = (win::rect_of(taskbar), win::rect_of(tray), win::monitor_rect(monitor, false)) {
+            if !self.fullscreen_app_on(taskbar, mon) {
+                let dpi = unsafe { GetDpiForWindow(taskbar) };
+                let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+                if (scale - self.scale).abs() > 0.001 {
+                    self.scale = scale;
+                    self.bounds = None;
+                }
+                target = place(tb, tr, self.size(), mon);
+            }
+        }
+        let Some(t) = target else {
+            if self.shown {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.hide_tip();
+            }
+            self.shown = false;
+            return;
+        };
+        let moved = self.bounds != Some(t);
+        self.bounds = Some(t);
+        if moved {
+            self.render();
+        }
+        // Re-raise only when the taskbar has come above us; always raising would also cover our menu.
+        let raise = !self.shown || moved || win::is_above(taskbar, self.hwnd);
+        if raise && !self.menu_open {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    t.left,
+                    t.top,
+                    t.width(),
+                    t.height(),
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        self.shown = true;
+    }
+
+    fn fullscreen_app_on(&self, taskbar: HWND, monitor: Rect) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() || fg == self.hwnd {
+            return false;
+        }
+        let class = win::class_name(fg);
+        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return false;
+        }
+        let covers_monitor = win::rect_of(fg).is_some_and(|r| covers(r, monitor));
+        let same_monitor = win::monitor_of(fg) == win::monitor_of(taskbar);
+        hide_for_fullscreen(win::notification_state(), same_monitor, covers_monitor)
+    }
+
+    /// Draws the current look. Nothing is drawn until the widget has a place, so it never flashes at (0,0).
+    fn render(&mut self) {
+        let Some(bounds) = self.bounds else { return };
+        let (w, h) = self.size();
+        let s = self.scale;
+        let frame = self.state.frame.clone();
+        let has_data = frame.is_some();
+        let imbalance = self.state.imbalance;
+        let bar = color(bar_color(self.settings.color, imbalance, has_data), 1.0);
+        let text = color(text_color(imbalance, has_data), 1.0);
+        let sep = self.separator.clone();
+        let highest = frame.as_ref().map(|f| f.current_a[highest_index(&f.current_a)]);
+        let weight = self.settings.weight.value();
+        let style = self.settings.style;
+        let currents = frame.as_ref().map_or([0.0; 6], |f| f.current_a);
+
+        // Alpha 1/255 keeps the whole area hoverable and clickable while it looks fully transparent.
+        if self.canvas.begin(w, h, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 / 255.0 }).is_err() {
+            return;
+        }
+        let side_width = (style.logical_size().0 as f32 - TEXT_LEFT) * s;
+        let side = |canvas: &mut Canvas, label: &str, size: f32, top: f32, height: f32| {
+            canvas.text(
+                label,
+                TEXT_FONT,
+                weight,
+                px(size, s) as f32,
+                px(TEXT_LEFT, s) as f32,
+                px(top, s) as f32,
+                side_width,
+                px(height, s) as f32,
+                Align::Left,
+                text,
+            );
+        };
+        match style {
+            Style::Numbers => {
+                let hi = frame.as_ref().map(|f| highest_index(&f.current_a));
+                let xs = steps(1.0, NUMBER_COLUMN, 3, s);
+                let ys = [px(3.0, s), px(20.0, s)];
+                for i in 0..6 {
+                    let c = if Some(i) == hi && !imbalance { bar } else { text };
+                    let label = short_label(frame.as_ref().map(|f| f.current_a[i]), &sep);
+                    self.canvas.text(
+                        &label,
+                        TEXT_FONT,
+                        weight,
+                        px(12.0, s) as f32,
+                        xs[i % 3] as f32,
+                        ys[i / 3] as f32,
+                        px(NUMBER_COLUMN, s) as f32,
+                        px(17.0, s) as f32,
+                        Align::Center,
+                        c,
+                    );
+                }
+            }
+            Style::Meters => {
+                let (width, height, pitch, left) = (px(METER_WIDTH, s), px(METER_HEIGHT, s), px(METER_PITCH, s), px(METER_LEFT, s));
+                let top = (px(HEIGHT as f32, s) - (pitch * 5 + height)) / 2;
+                for (i, a) in currents.iter().enumerate() {
+                    let len = bar_length(*a, width, height);
+                    let y = top + i as i32 * pitch;
+                    self.canvas.fill_round_rect(left as f32, y as f32, len as f32, height as f32, height as f32 / 2.0, bar);
+                }
+                side(&mut self.canvas, &amps_label(highest, &sep), 13.0, 0.0, 40.0);
+            }
+            Style::BarsHighest | Style::BarsHighestPower => {
+                let (max, width) = (px(BAR_MAX, s), px(BAR_WIDTH, s));
+                let bottom = px(BAR_TOP, s) + max;
+                for (i, x) in steps(2.0, BAR_PITCH, 6, s).into_iter().enumerate() {
+                    let len = bar_length(currents[i], max, px(BAR_MIN, s));
+                    let radius = len.min(width) as f32 / 2.0;
+                    self.canvas.fill_round_rect(x as f32, (bottom - len) as f32, width as f32, len as f32, radius, bar);
+                }
+                if style == Style::BarsHighestPower {
+                    // The clock's size: two lines like its time and date.
+                    side(&mut self.canvas, &amps_label(highest, &sep), 12.0, 4.0, 18.0);
+                    side(&mut self.canvas, &watts_label(frame.as_ref().map(|f| f.total_w), &sep), 12.0, 20.0, 18.0);
+                } else {
+                    side(&mut self.canvas, &amps_label(highest, &sep), 13.0, 0.0, 40.0);
+                }
+            }
+        }
+        if self.canvas.end().is_ok() {
+            self.canvas.present(self.hwnd, bounds.left, bounds.top);
+        }
+    }
+}
+

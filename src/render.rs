@@ -1,0 +1,306 @@
+//! Drawing into a see-through bitmap with Direct2D and DirectWrite (the engine the Windows 11 clock
+//! uses), then putting it on screen as a per-pixel transparent window.
+
+use crate::model::Rgb;
+use std::collections::HashMap;
+use windows::core::{Result, HSTRING};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const TEXT_FONT: &str = "Segoe UI Variable Text";
+pub const ICON_FONT: &str = "Segoe Fluent Icons";
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Align {
+    Left,
+    Center,
+    #[allow(dead_code)]
+    Right,
+}
+
+pub struct Canvas {
+    write: IDWriteFactory,
+    target: ID2D1DCRenderTarget,
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    size: (i32, i32),
+    formats: HashMap<(String, i32, u32, Align), IDWriteTextFormat>,
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            self.release_bitmap();
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+pub fn color(c: Rgb, alpha: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: c.0 as f32 / 255.0, g: c.1 as f32 / 255.0, b: c.2 as f32 / 255.0, a: alpha }
+}
+
+impl Canvas {
+    pub fn new() -> Result<Canvas> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                // On the CPU: a few small images a second need no graphics card, and loading its driver
+                // would cost tens of megabytes and a dozen threads.
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let target = d2d.CreateDCRenderTarget(&props)?;
+            // Grayscale like the clock: the taskbar is see-through, so colored ClearType edges would show.
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let dc = CreateCompatibleDC(None);
+            Ok(Canvas {
+                write,
+                target,
+                dc,
+                bitmap: HBITMAP::default(),
+                old: HGDIOBJ::default(),
+                bits: std::ptr::null_mut(),
+                size: (0, 0),
+                formats: HashMap::new(),
+            })
+        }
+    }
+
+    unsafe fn release_bitmap(&mut self) {
+        if !self.bitmap.is_invalid() {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap);
+            self.bitmap = HBITMAP::default();
+        }
+    }
+
+    /// Starts a frame of `w` x `h` pixels, cleared to `background` (straight alpha).
+    pub fn begin(&mut self, w: i32, h: i32, background: D2D1_COLOR_F) -> Result<()> {
+        unsafe {
+            if self.bitmap.is_invalid() || self.size != (w, h) {
+                self.release_bitmap();
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                self.bitmap = CreateDIBSection(self.dc, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+                self.bits = bits as *mut u8;
+                self.old = SelectObject(self.dc, self.bitmap);
+                self.size = (w, h);
+            }
+            self.target.BindDC(self.dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
+            self.target.BeginDraw();
+            self.target.SetTransform(&Matrix3x2::identity());
+            self.target.Clear(Some(&background));
+        }
+        Ok(())
+    }
+
+    pub fn end(&mut self) -> Result<()> {
+        unsafe { self.target.EndDraw(None, None) }
+    }
+
+    pub fn fill_round_rect(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: D2D1_COLOR_F) {
+        unsafe {
+            if let Ok(brush) = self.target.CreateSolidColorBrush(&fill, None) {
+                let rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.target.FillRoundedRectangle(&rect, &brush);
+            }
+        }
+    }
+
+    pub fn stroke_round_rect(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, stroke: D2D1_COLOR_F, width: f32) {
+        unsafe {
+            if let Ok(brush) = self.target.CreateSolidColorBrush(&stroke, None) {
+                let rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.target.DrawRoundedRectangle(&rect, &brush, width, None);
+            }
+        }
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, fill: D2D1_COLOR_F, edge: D2D1_COLOR_F, edge_width: f32) {
+        unsafe {
+            let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r };
+            if let Ok(b) = self.target.CreateSolidColorBrush(&fill, None) {
+                self.target.FillEllipse(&e, &b);
+            }
+            if let Ok(b) = self.target.CreateSolidColorBrush(&edge, None) {
+                self.target.DrawEllipse(&e, &b, edge_width, None);
+            }
+        }
+    }
+
+    fn format(&mut self, family: &str, weight: i32, size: f32, align: Align) -> Result<IDWriteTextFormat> {
+        let key = (family.to_string(), weight, size.to_bits(), align);
+        if let Some(f) = self.formats.get(&key) {
+            return Ok(f.clone());
+        }
+        let f = unsafe {
+            let f = self.write.CreateTextFormat(
+                &HSTRING::from(family),
+                None,
+                DWRITE_FONT_WEIGHT(weight),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                &HSTRING::from("en-us"),
+            )?;
+            f.SetTextAlignment(match align {
+                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            f
+        };
+        self.formats.insert(key, f.clone());
+        Ok(f)
+    }
+
+    /// One line of text, vertically centred in the box.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text(&mut self, s: &str, family: &str, weight: i32, size: f32, x: f32, y: f32, w: f32, h: f32, align: Align, fill: D2D1_COLOR_F) {
+        let Ok(format) = self.format(family, weight, size, align) else { return };
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            if let Ok(brush) = self.target.CreateSolidColorBrush(&fill, None) {
+                self.target.DrawText(
+                    &wide,
+                    &format,
+                    &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    /// Width and height of one line of text.
+    pub fn measure(&mut self, s: &str, family: &str, weight: i32, size: f32) -> (f32, f32) {
+        let Ok(format) = self.format(family, weight, size, Align::Left) else { return (0.0, 0.0) };
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.write.CreateTextLayout(&wide, &format, 10000.0, 10000.0) else { return (0.0, 0.0) };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_err() {
+                return (0.0, 0.0);
+            }
+            (m.widthIncludingTrailingWhitespace, m.height)
+        }
+    }
+
+    /// Shows the finished frame as the window's whole look, at (x, y) on screen.
+    pub fn present(&self, hwnd: HWND, x: i32, y: i32) {
+        unsafe {
+            let screen = GetDC(None);
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen,
+                Some(&POINT { x, y }),
+                Some(&SIZE { cx: self.size.0, cy: self.size.1 }),
+                self.dc,
+                Some(&POINT { x: 0, y: 0 }),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            ReleaseDC(None, screen);
+        }
+    }
+
+    /// The finished frame's pixels: premultiplied blue, green, red, alpha; rows top to bottom.
+    #[allow(dead_code)]
+    pub fn pixels(&self) -> &[u8] {
+        if self.bits.is_null() {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.bits, (self.size.0 * self.size.1 * 4) as usize) }
+    }
+
+    /// Hands over the finished frame as a bitmap (for menu icons); the caller deletes it.
+    pub fn take_bitmap(&mut self) -> HBITMAP {
+        unsafe {
+            SelectObject(self.dc, self.old);
+        }
+        let b = self.bitmap;
+        self.bitmap = HBITMAP::default();
+        self.bits = std::ptr::null_mut();
+        self.size = (0, 0);
+        b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::WHITE;
+
+    fn coverage(weight: i32, text: &str) -> u64 {
+        let mut c = Canvas::new().unwrap();
+        c.begin(80, 24, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }).unwrap();
+        c.text(text, TEXT_FONT, weight, 15.0, 0.0, 0.0, 80.0, 24.0, Align::Left, color(WHITE, 1.0));
+        c.end().unwrap();
+        c.pixels().chunks(4).map(|p| p[3] as u64).sum()
+    }
+
+    #[test]
+    fn heavier_weights_cover_more() {
+        let (regular, semibold, bold) = (coverage(400, "0,8 A"), coverage(600, "0,8 A"), coverage(700, "0,8 A"));
+        assert!(regular > 0);
+        assert!(semibold > regular * 11 / 10, "regular {regular}, semibold {semibold}");
+        assert!(bold > semibold, "semibold {semibold}, bold {bold}");
+    }
+
+    #[test]
+    fn empty_text_draws_nothing() {
+        assert_eq!(coverage(400, ""), 0);
+    }
+
+    #[test]
+    fn text_has_solid_cores() {
+        let mut c = Canvas::new().unwrap();
+        c.begin(40, 24, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }).unwrap();
+        c.text("8", TEXT_FONT, 400, 15.0, 0.0, 0.0, 40.0, 24.0, Align::Center, color(WHITE, 1.0));
+        c.end().unwrap();
+        assert!(c.pixels().chunks(4).filter(|p| p[3] > 200).count() > 5);
+    }
+}
