@@ -128,7 +128,7 @@ pub fn run(silent: bool) {
                 hwnd,
                 canvas,
                 scale,
-                theme: win::theme(),
+                theme: setup_theme(),
                 screen: Screen::Ask,
                 updating,
                 autostart,
@@ -241,7 +241,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
             with(|d| {
-                let theme = win::theme();
+                let theme = setup_theme();
                 if theme != d.theme {
                     d.theme = theme;
                     d.apply_theme();
@@ -256,6 +256,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Windows' light or dark, or the theme chosen in the widget's settings if it was installed before.
+fn setup_theme() -> Theme {
+    win::theme_with(crate::settings::Settings::load().theme.dark(win::system_dark()))
 }
 
 /// What a click (or Enter, Esc, Space) does.

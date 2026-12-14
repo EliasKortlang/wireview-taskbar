@@ -275,7 +275,7 @@ impl App {
         if let Some(tip) = &mut self.tip {
             if tip.visible() {
                 let lines = tooltip_lines(self.state.frame.as_ref(), self.state.imbalance, &self.separator);
-                tip.update(&lines, self.scale);
+                tip.update(&lines, self.scale, self.settings.theme.dark(self.theme.dark));
             }
         }
     }
@@ -287,8 +287,15 @@ impl App {
         }
         let lines = tooltip_lines(self.state.frame.as_ref(), self.state.imbalance, &self.separator);
         if let Some(tip) = &mut self.tip {
-            tip.show(&lines, self.scale, bounds, self.hwnd);
+            tip.show(&lines, self.scale, bounds, self.settings.theme.dark(self.theme.dark));
         }
+    }
+
+    /// The look for the menu, hover box and windows: the taskbar's, unless a theme is chosen in settings.
+    /// (The widget itself always follows the taskbar, or its text would vanish.)
+    pub fn ui_theme(&self) -> Theme {
+        let dark = self.settings.theme.dark(self.theme.dark);
+        if dark == self.theme.dark { self.theme } else { win::theme_with(dark) }
     }
 
     /// A short message in the hover box above the widget, gone after a few seconds.
@@ -298,7 +305,7 @@ impl App {
             return;
         }
         if let Some(tip) = &mut self.tip {
-            tip.show(&[text.to_string()], self.scale, bounds, self.hwnd);
+            tip.show(&[text.to_string()], self.scale, bounds, self.settings.theme.dark(self.theme.dark));
         }
         unsafe {
             SetTimer(self.hwnd, TIMER_MESSAGE, 5000, None);

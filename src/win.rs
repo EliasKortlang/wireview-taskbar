@@ -85,8 +85,12 @@ pub fn system_dark() -> bool {
 /// Light or dark mode and the accent color, in the shades Windows itself uses for them: a lighter
 /// accent on a dark taskbar, a darker one on a light taskbar.
 pub fn theme() -> crate::model::Theme {
+    theme_with(system_dark())
+}
+
+/// The accent shades for light or dark, whatever Windows itself is set to.
+pub fn theme_with(dark: bool) -> crate::model::Theme {
     use crate::model::{Rgb, Theme};
-    let dark = system_dark();
     let mut palette = [0u8; 32];
     let mut size = palette.len() as u32;
     let path = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");

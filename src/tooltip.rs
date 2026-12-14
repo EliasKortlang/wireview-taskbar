@@ -59,13 +59,13 @@ impl Tip {
     }
 
     /// Shows the box above the widget, centred on the mouse.
-    pub fn show(&mut self, lines: &[String], scale: f32, widget: Rect, _owner: HWND) {
+    pub fn show(&mut self, lines: &[String], scale: f32, widget: Rect, dark: bool) {
         let mut cursor = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
         }
         self.anchor = Some((widget, cursor.x));
-        self.draw(lines, scale);
+        self.draw(lines, scale, dark);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -74,9 +74,9 @@ impl Tip {
     }
 
     /// New values while it's open.
-    pub fn update(&mut self, lines: &[String], scale: f32) {
+    pub fn update(&mut self, lines: &[String], scale: f32, dark: bool) {
         if self.shown {
-            self.draw(lines, scale);
+            self.draw(lines, scale, dark);
         }
     }
 
@@ -92,9 +92,8 @@ impl Tip {
         self.shown = false;
     }
 
-    fn draw(&mut self, lines: &[String], scale: f32) {
+    fn draw(&mut self, lines: &[String], scale: f32, dark: bool) {
         let Some((widget, cursor_x)) = self.anchor else { return };
-        let dark = win::system_dark();
         let (background, border, ink) = if dark {
             (Rgb(44, 44, 44), Rgb(70, 70, 70), Rgb(255, 255, 255))
         } else {

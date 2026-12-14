@@ -23,7 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WIDTH: f32 = 640.0;
 const PAD: f32 = 24.0;
 const CARD_PAD: f32 = 16.0;
-const CARD_GAP: f32 = 8.0;
+const CARD_GAP: f32 = 4.0; // between cards in a group, as in Windows Settings
+const SECTION_GAP: f32 = 28.0;
+const HEADING: f32 = 20.0; // a group's heading line, with 8 px below it
+const CARD_RADIUS: f32 = 4.0;
 const TILE_W: f32 = 104.0;
 const TILE_H: f32 = 52.0;
 const TILE_GAP: f32 = 8.0;
@@ -35,6 +38,7 @@ enum Hit {
     Style(usize),
     Color(usize),
     Weight(usize),
+    Theme(usize),
     Autostart,
     AutoUpdate,
     CheckNow,
@@ -63,7 +67,10 @@ fn with<R>(f: impl FnOnce(&mut Window) -> R) -> Option<R> {
 struct View {
     settings: Settings,
     state: crate::device::ReadingState,
+    /// The window's look.
     theme: Theme,
+    /// The taskbar's, for the previews.
+    taskbar: Theme,
     separator: String,
     autostart: bool,
     status: String,
@@ -74,7 +81,8 @@ fn view() -> Option<View> {
     with_app(|app| View {
         settings: app.settings,
         state: app.state.clone(),
-        theme: app.theme,
+        theme: app.ui_theme(),
+        taskbar: app.theme,
         separator: app.separator.clone(),
         autostart: autostart_enabled(),
         status: app.update_status.clone(),
@@ -108,7 +116,7 @@ pub fn open() {
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("WireViewTaskbarSettings"),
-            w!("WireView Taskbar settings"),
+            w!("WireView Taskbar"),
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -144,10 +152,10 @@ pub fn refresh() {
     with(|w| w.draw());
 }
 
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0);
 
 fn apply_theme(hwnd: HWND) {
-    let dark = with_app(|a| a.theme.dark).unwrap_or(true);
+    let dark = with_app(|a| a.ui_theme().dark).unwrap_or(true);
     unsafe {
         let d: i32 = dark as i32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d as *const _ as *const _, 4);
@@ -267,6 +275,7 @@ fn act(hit: Hit) {
                     Hit::Color(i) => s.color = BarColor::ALL[i],
                     Hit::Weight(i) => s.weight = TextWeight::MENU_ORDER[i],
                     Hit::AutoUpdate => s.auto_update = !s.auto_update,
+                    Hit::Theme(i) => s.theme = ThemeMode::ALL[i],
                     _ => {}
                 }
                 if s != app.settings {
@@ -274,6 +283,9 @@ fn act(hit: Hit) {
                 }
             });
         }
+    }
+    if let Some(hwnd) = with(|w| w.hwnd) {
+        apply_theme(hwnd);
     }
     refresh();
 }
@@ -325,11 +337,20 @@ impl Window {
         let label_h = u(20.0);
         let tiles_h = u(TILE_H) + u(6.0) + u(32.0);
         let row = u(68.0);
-        let heights = [u(CARD_PAD) + label_h + u(12.0) + tiles_h + u(CARD_PAD) - u(4.0), row, row, row, row, row];
-        let title_h = u(32.0);
+        let heights = [u(CARD_PAD) + label_h + u(12.0) + tiles_h + u(CARD_PAD) - u(4.0), row, row, row, row, row, row];
+        // Page title, then two groups under headings: Appearance (cards 0-2) and General (3-5).
+        let title_h = u(40.0);
         let mut tops = Vec::new();
-        let mut y = u(PAD) + title_h + u(20.0);
-        for h in heights {
+        let mut headings = Vec::new();
+        let mut y = u(PAD) + title_h + u(16.0);
+        for (i, h) in heights.iter().enumerate() {
+            if i == 0 || i == 4 {
+                if i == 4 {
+                    y += u(SECTION_GAP) - u(CARD_GAP);
+                }
+                headings.push(y);
+                y += u(HEADING) + u(8.0);
+            }
             tops.push(y);
             y += h + u(CARD_GAP);
         }
@@ -341,13 +362,15 @@ impl Window {
         let mut targets: Vec<(Hit, f32, f32, f32, f32)> = Vec::new();
         let c = &mut self.canvas;
 
-        // Header.
-        c.app_icon(u(PAD), u(PAD), px(32.0, s));
-        c.text("WireView Taskbar", "Segoe UI Variable Display", 600, 20.0 * s, u(PAD) + u(44.0), u(PAD), w, title_h, Align::Left, p.text);
+        // Page title and group headings, like Windows Settings.
+        c.text("Settings", "Segoe UI Variable Display", 600, 28.0 * s, u(PAD), u(PAD), w, title_h, Align::Left, p.text);
+        for (y, text) in headings.iter().zip(["Appearance", "General"]) {
+            c.text(text, TEXT_FONT, 600, FONT * s, card_x, *y, w, u(HEADING), Align::Left, p.text);
+        }
 
         let card_box = |c: &mut Canvas, i: usize| {
-            c.fill_round_rect(card_x, tops[i], card_w, heights[i], u(6.0), card);
-            c.stroke_round_rect(card_x + 0.5, tops[i] + 0.5, card_w - 1.0, heights[i] - 1.0, u(6.0), card_edge, 1.0);
+            c.fill_round_rect(card_x, tops[i], card_w, heights[i], u(CARD_RADIUS), card);
+            c.stroke_round_rect(card_x + 0.5, tops[i] + 0.5, card_w - 1.0, heights[i] - 1.0, u(CARD_RADIUS), card_edge, 1.0);
         };
         let label = |c: &mut Canvas, text: &str, i: usize, secondary: Option<&str>| {
             if let Some(sub) = secondary {
@@ -362,7 +385,8 @@ impl Window {
         card_box(c, 0);
         c.text("Style", TEXT_FONT, 400, FONT * s, inner_x, tops[0] + u(CARD_PAD), w, label_h, Align::Left, p.text);
         let tiles_y = tops[0] + u(CARD_PAD) + label_h + u(12.0);
-        let taskbar_bg = if v.theme.dark { color(Rgb(28, 28, 28), 1.0) } else { color(Rgb(238, 238, 238), 1.0) };
+        // The previews follow the window's theme, so they never stand out as black boxes on a light page.
+        let taskbar_bg = if v.theme.dark { color(Rgb(28, 28, 28), 1.0) } else { color(Rgb(243, 243, 243), 1.0) };
         for (i, style) in Style::ALL.into_iter().enumerate() {
             let x = inner_x + i as f32 * (u(TILE_W) + u(TILE_GAP));
             let (tw, th) = (u(TILE_W), u(TILE_H));
@@ -397,7 +421,7 @@ impl Window {
                 let r = u(10.0);
                 if on {
                     c.fill_circle(x + r, cy, r, color(accent, [1.0, 0.9, 0.8][st]), color(accent, 0.0), 0.0);
-                    c.fill_circle(x + r, cy, u([4.0, 5.0, 3.5][st]), p.on_accent, p.on_accent, 0.0);
+                    c.fill_circle(x + r, cy, u([6.0, 7.0, 5.0][st]), p.on_accent, p.on_accent, 0.0);
                 } else {
                     c.fill_circle(x + r, cy, r - 0.5, p.button[st], p.check_edge, 1.0);
                 }
@@ -418,7 +442,7 @@ impl Window {
         let colors = BarColor::ALL
             .into_iter()
             .enumerate()
-            .map(|(i, bc)| (bc.label(v.theme).to_string(), Some(bc.rgb(v.theme)), 400, v.settings.color == bc, Hit::Color(i)))
+            .map(|(i, bc)| (bc.label(v.taskbar).to_string(), None, 400, v.settings.color == bc, Hit::Color(i)))
             .collect();
         radios(c, &mut targets, 1, colors);
 
@@ -450,27 +474,37 @@ impl Window {
             targets.push((hit, x - u(64.0), tops[i], inner_r + u(CARD_PAD), tops[i] + heights[i]));
         };
 
-        // 4. Start with Windows.
+        // 4. Theme for menus and windows.
         card_box(c, 3);
-        label(c, "Start with Windows", 3, Some("Show the widget after you sign in"));
-        toggle(c, &mut targets, 3, v.autostart, Hit::Autostart);
+        label(c, "Theme", 3, Some("Menus and windows"));
+        let themes = ThemeMode::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (t.name().to_string(), None, 400, v.settings.theme == t, Hit::Theme(i)))
+            .collect();
+        radios(c, &mut targets, 3, themes);
 
-        // 5. Automatic updates.
+        // 5. Start with Windows.
         card_box(c, 4);
-        label(c, "Update automatically", 4, Some("Install new versions from GitHub by itself"));
-        toggle(c, &mut targets, 4, v.settings.auto_update, Hit::AutoUpdate);
+        label(c, "Start with Windows", 4, Some("Show the widget after you sign in"));
+        toggle(c, &mut targets, 4, v.autostart, Hit::Autostart);
 
-        // 6. Version and "Check for updates".
+        // 6. Automatic updates.
         card_box(c, 5);
+        label(c, "Update automatically", 5, Some("Install new versions from GitHub by itself"));
+        toggle(c, &mut targets, 5, v.settings.auto_update, Hit::AutoUpdate);
+
+        // 7. Version and "Check for updates".
+        card_box(c, 6);
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
         let status = if v.checking { "Checking for updates…".to_string() } else { v.status.clone() };
         if status.is_empty() {
-            label(c, &version, 5, None);
+            label(c, &version, 6, None);
         } else {
-            label(c, &version, 5, Some(&status));
+            label(c, &version, 6, Some(&status));
         }
         let (bw, bh) = (u(160.0), u(32.0));
-        let (bx, by) = (inner_r - bw, tops[5] + ((heights[5] - bh) / 2.0).round());
+        let (bx, by) = (inner_r - bw, tops[6] + ((heights[6] - bh) / 2.0).round());
         let st = state(Hit::CheckNow);
         c.fill_round_rect(bx, by, bw, bh, u(4.0), p.button[st]);
         c.stroke_round_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);

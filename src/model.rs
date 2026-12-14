@@ -11,6 +11,33 @@ pub enum BarColor {
     Accent,
 }
 
+/// Light or dark for the menu, hover box and windows: Windows' own setting unless chosen here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+    pub fn name(self) -> &'static str {
+        match self {
+            ThemeMode::System => "System",
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+        }
+    }
+    /// Dark or not, given whether Windows is dark.
+    pub fn dark(self, system_dark: bool) -> bool {
+        match self {
+            ThemeMode::System => system_dark,
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        }
+    }
+}
+
 /// The taskbar's look: light or dark mode, and the accent color in the shade Windows uses on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
@@ -340,6 +367,13 @@ mod tests {
         assert_eq!(text_color(false, true, dark), WHITE);
         assert_eq!(text_color(true, true, dark), RED);
         assert_eq!(text_color(true, false, dark), GREY);
+    }
+
+    #[test]
+    fn theme_choice() {
+        assert!(ThemeMode::System.dark(true) && !ThemeMode::System.dark(false));
+        assert!(!ThemeMode::Light.dark(true));
+        assert!(ThemeMode::Dark.dark(false));
     }
 
     #[test]

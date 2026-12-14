@@ -28,7 +28,7 @@ pub fn show(hwnd: HWND) {
     let Some((scale, theme)) = with_app(|app| {
         app.hide_tip();
         app.menu_open = true;
-        (app.scale, app.theme)
+        (app.scale, app.ui_theme())
     }) else {
         return;
     };
