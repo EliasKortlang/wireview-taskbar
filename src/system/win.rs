@@ -117,38 +117,40 @@ fn display_of(hwnd: HWND) -> u8 {
     crate::model::display_number(&String::from_utf16_lossy(&info.szDevice[..n])).unwrap_or(0)
 }
 
-/// Where the clock and tray icons start on a taskbar, asked of Windows' UI Automation: the taskbars on
-/// other displays draw their clock without a window of its own. None if it has none.
-pub fn tray_left(taskbar: HWND) -> Option<i32> {
+/// The parts of a taskbar's clock and tray icons, asked of Windows' UI Automation: the taskbars on
+/// other displays draw their clock without a window of its own. Slow (a round trip to Explorer), so
+/// it's asked from a thread of its own, never the one that runs the widget.
+pub fn tray_parts(taskbar: HWND) -> Vec<Rect> {
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Accessibility::*;
+    let mut parts = Vec::new();
     unsafe {
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let root = uia.ElementFromHandle(taskbar).ok()?;
+        let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else { return parts };
+        let Ok(root) = uia.ElementFromHandle(taskbar) else { return parts };
         // One round trip to Explorer: every element with its class and position.
-        let cache = uia.CreateCacheRequest().ok()?;
-        cache.AddProperty(UIA_ClassNamePropertyId).ok()?;
-        cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
-        let all = root.FindAllBuildCache(TreeScope_Descendants, &uia.CreateTrueCondition().ok()?, &cache).ok()?;
-        let mut left: Option<i32> = None;
-        for i in 0..all.Length().ok()? {
+        let Ok(cache) = uia.CreateCacheRequest() else { return parts };
+        if cache.AddProperty(UIA_ClassNamePropertyId).is_err() || cache.AddProperty(UIA_BoundingRectanglePropertyId).is_err() {
+            return parts;
+        }
+        let Ok(all) = uia.CreateTrueCondition().and_then(|c| root.FindAllBuildCache(TreeScope_Descendants, &c, &cache)) else { return parts };
+        for i in 0..all.Length().unwrap_or(0) {
             let Ok(e) = all.GetElement(i) else { continue };
             if e.CachedClassName().is_ok_and(|c| c.to_string().starts_with("SystemTray.")) {
                 if let Ok(r) = e.CachedBoundingRectangle() {
-                    if r.right > r.left {
-                        left = Some(left.map_or(r.left, |l| l.min(r.left)));
-                    }
+                    parts.push(Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
                 }
             }
         }
-        left
     }
+    parts
 }
 
-pub fn class_name(hwnd: HWND) -> String {
-    let mut buf = [0u16; 256];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+/// The window on top of the middle of a taskbar, unless that's the taskbar itself (or one of its parts).
+pub fn window_over(taskbar: HWND) -> Option<HWND> {
+    let tb = rect_of(taskbar)?;
+    let point = POINT { x: (tb.left + tb.right) / 2, y: (tb.top + tb.bottom) / 2 };
+    let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+    (!hit.is_invalid() && hit != taskbar).then_some(hit)
 }
 
 /// True when `other` is above `window` in the z-order.
@@ -233,7 +235,3 @@ pub fn decimal_separator() -> String {
     if n > 1 { String::from_utf16_lossy(&buf[..(n - 1) as usize]) } else { ".".into() }
 }
 
-/// Windows' own full-screen verdict (SHQueryUserNotificationState), if it gives one.
-pub fn notification_state() -> Option<i32> {
-    unsafe { windows::Win32::UI::Shell::SHQueryUserNotificationState().ok().map(|q| q.0) }
-}

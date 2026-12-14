@@ -21,6 +21,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const KEY: &str = r"Software\WireViewTaskbar";
 const VALUE: &str = "WireViewApp";
 
+/// Thermal Grizzly's page where their WireView app can be downloaded.
+pub const DOWNLOAD_PAGE: &str = "https://www.thermal-grizzly.com/en/blog/new-software-and-first-firmware-update-for-wireview-pro-ii";
+
+/// Opens the download page in the browser.
+pub fn open_download_page() {
+    unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(DOWNLOAD_PAGE), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
 /// Thermal Grizzly's app (WireView2.exe and the like), not this widget or its setup.
 pub fn is_wireview_app(exe_name: &str) -> bool {
     let name = exe_name.to_ascii_lowercase();

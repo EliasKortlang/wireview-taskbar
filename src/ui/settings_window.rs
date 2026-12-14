@@ -75,6 +75,7 @@ enum Hit {
     Language,
     Display,
     Browse,
+    Download,
     Notify,
     TestAlarm,
     Autostart,
@@ -524,6 +525,7 @@ fn act(hwnd: HWND, hit: Hit) {
         Hit::CheckNow => {
             with_app(|app| app.check_for_updates(crate::ui::widget::Asked::FromSettings));
         }
+        Hit::Download => crate::system::wireview_app::open_download_page(),
         Hit::Browse => {
             if crate::system::wireview_app::choose(hwnd) {
                 with(|w| w.app_path = app_path());
@@ -809,6 +811,7 @@ impl Window {
         // Buttons sized to their text.
         let button = |measure: &mut dyn FnMut(&str, i32, f32) -> f32, text: &str| (measure(text, 400, FONT * s) + u(24.0) * 2.0).max(u(96.0)).round();
         let browse_w = button(&mut measure, t.browse);
+        let download_w = (u(34.0) + measure(t.download, 400, FONT * s) + u(16.0)).round().max(u(96.0));
         let test_w = button(&mut measure, t.send_test);
         let more_w = button(&mut measure, t.more_colors);
         let check_w = (u(34.0) + measure(t.menu_check_updates, 400, FONT * s) + u(16.0)).round();
@@ -816,7 +819,7 @@ impl Window {
         let percent = format!("{}%", v.settings.blur_opacity);
         let percent_w = measure("100%", 400, FONT * s).ceil();
         let app_text = match &self.app_path {
-            Some(path) => shorten(c, path, SMALL * s, text_w - browse_w - u(24.0)),
+            Some(path) => shorten(c, path, SMALL * s, text_w - browse_w - download_w - u(32.0)),
             None => t.wireview_app_missing.to_string(),
         };
         let display_hint = if self.displays.len() > 1 { t.display_hint } else { t.display_more };
@@ -837,7 +840,7 @@ impl Window {
             (8, "\u{E9D2}", t.dot_graph, Some(t.dot_graph_hint), toggle_w),
             (9, "\u{E774}", t.language, None, language_w),
             (10, "\u{E7F4}", t.display, Some(display_hint), display_w),
-            (11, "\u{E8E5}", t.wireview_app, Some(app_text.as_str()), browse_w),
+            (11, "\u{E8E5}", t.wireview_app, Some(app_text.as_str()), download_w + u(8.0) + browse_w),
             (12, "\u{EA8F}", t.alarm_notification, Some(t.alarm_hint), test_w + u(16.0) + toggle_w),
             (13, "\u{E7E8}", t.start_with_windows, Some(t.start_hint), toggle_w),
             (14, "\u{E7C4}", t.tray_icon, Some(t.tray_icon_hint), toggle_w),
@@ -1132,6 +1135,8 @@ impl Window {
         card_box(c, 11);
         label(c, 11, rows[7].1, t.wireview_app, Some(&app_text));
         push_button(c, &mut targets, Hit::Browse, t.browse, None, anchor(11).0 - browse_w, button_y(11), browse_w);
+        let download_x = anchor(11).0 - browse_w - u(8.0) - download_w;
+        push_button(c, &mut targets, Hit::Download, t.download, Some("\u{E896}"), download_x, button_y(11), download_w);
 
         // 12. The alarm as a Windows notification, with a test.
         card_box(c, 12);

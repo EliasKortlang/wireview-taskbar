@@ -65,9 +65,8 @@ pub struct App {
     message_shown: bool,
     /// The taskbar the widget sits on.
     taskbar: HWND,
-    /// Where a secondary taskbar's clock starts, asked of UI Automation now and then: (taskbar, its
-    /// position, the clock's left edge, when).
-    tray_cache: Option<(HWND, Rect, Option<i32>, std::time::Instant)>,
+    /// Since when the chosen display's taskbar has been missing.
+    missing_since: Option<std::time::Instant>,
     /// The last minute of readings, for the graph in the hover box.
     pub history: std::collections::VecDeque<Option<[f64; 6]>>,
     alarm: crate::ui::alarm::Watch,
@@ -155,7 +154,7 @@ pub fn run(demo_imbalance: bool) {
                 checking: false,
                 message_shown: false,
                 taskbar: HWND::default(),
-                tray_cache: None,
+                missing_since: None,
                 history: std::collections::VecDeque::with_capacity(HISTORY),
                 alarm: Default::default(),
                 tip: tooltip::Tip::new(instance.into(), settings.blur),
@@ -530,7 +529,14 @@ impl App {
 
     pub fn update_placement(&mut self) {
         let bars = win::taskbars();
-        let pick = choose_taskbar(self.settings.display, &bars.iter().map(|b| (b.display, b.main)).collect::<Vec<_>>());
+        let found = self.settings.display == 0 || bars.iter().any(|b| b.display == self.settings.display);
+        let missing_ms = if found {
+            self.missing_since = None;
+            0
+        } else {
+            self.missing_since.get_or_insert_with(std::time::Instant::now).elapsed().as_millis() as u64
+        };
+        let pick = choose_taskbar(self.settings.display, &bars.iter().map(|b| (b.display, b.main)).collect::<Vec<_>>(), missing_ms);
         let (taskbar, main) = pick.map_or((HWND::default(), true), |i| (bars[i].hwnd, bars[i].main));
         if taskbar != self.taskbar {
             self.taskbar = taskbar;
@@ -583,30 +589,23 @@ impl App {
         self.shown = true;
     }
 
-    /// The clock area of a taskbar on another display, which has no tray window: from UI Automation,
-    /// asked again when the taskbar moves or every few seconds (the clock's width changes with the time).
+    /// The clock area of a taskbar on another display, which has no tray window: found by a thread of
+    /// its own (see `tray_watch`). None until it has answered for this taskbar where it is now.
     fn secondary_tray(&mut self, taskbar: HWND) -> Option<Rect> {
         let tb = win::rect_of(taskbar)?;
-        let fresh = matches!(self.tray_cache, Some((h, r, _, t)) if h == taskbar && r == tb && t.elapsed().as_secs() < 5);
-        if !fresh {
-            self.tray_cache = Some((taskbar, tb, win::tray_left(taskbar), std::time::Instant::now()));
+        let known = tray_watch(taskbar);
+        let (h, r, left) = known?;
+        if h != taskbar.0 as isize || r != tb {
+            return None;
         }
-        let left = self.tray_cache.and_then(|c| c.2).filter(|&l| l > tb.left && l <= tb.right).unwrap_or(tb.right);
-        Some(Rect { left, ..tb })
+        Some(Rect { left: left.unwrap_or(tb.right), ..tb })
     }
 
+    /// Whether a window covers the taskbar and its whole screen (a full-screen game or video): then the
+    /// taskbar is out of sight, and the widget goes too.
     fn fullscreen_app_on(&self, taskbar: HWND, monitor: Rect) -> bool {
-        let fg = unsafe { GetForegroundWindow() };
-        if fg.is_invalid() || fg == self.hwnd {
-            return false;
-        }
-        let class = win::class_name(fg);
-        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
-            return false;
-        }
-        let covers_monitor = win::rect_of(fg).is_some_and(|r| covers(r, monitor));
-        let same_monitor = win::monitor_of(fg) == win::monitor_of(taskbar);
-        hide_for_fullscreen(win::notification_state(), same_monitor, covers_monitor)
+        let over = win::window_over(taskbar).filter(|&w| w != self.hwnd).and_then(win::rect_of);
+        hides_taskbar(over, monitor)
     }
 
     /// Draws the current look. Nothing is drawn until the widget has a place, so it never flashes at (0,0).
@@ -719,4 +718,42 @@ pub fn paint(canvas: &mut Canvas, settings: Settings, state: &ReadingState, hist
                 }
             }
         }
+}
+
+/// What the clock watcher last found: (taskbar, where it was, where its clock starts or None if it has
+/// none), and which taskbar it should look at.
+static TRAY_FOUND: std::sync::Mutex<Option<(isize, Rect, Option<i32>)>> = std::sync::Mutex::new(None);
+static TRAY_WANTED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Asks for a taskbar's clock position and gives the last answer. The question goes to UI Automation
+/// on a thread of its own: it waits on Explorer, and waiting on the widget's own thread let clicks and
+/// timers run in the middle of it. A failed answer keeps the last good one, so the widget doesn't jump
+/// onto the clock.
+fn tray_watch(taskbar: HWND) -> Option<(isize, Rect, Option<i32>)> {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    TRAY_WANTED.store(taskbar.0 as isize, std::sync::atomic::Ordering::Relaxed);
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("clock".into()).spawn(|| {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            loop {
+                let wanted = TRAY_WANTED.load(std::sync::atomic::Ordering::Relaxed);
+                let taskbar = HWND(wanted as *mut _);
+                if let Some(tb) = win::rect_of(taskbar) {
+                    let left = tray_left_of(&win::tray_parts(taskbar), tb);
+                    let mut found = TRAY_FOUND.lock().unwrap_or_else(|e| e.into_inner());
+                    let same = matches!(*found, Some((h, r, _)) if h == wanted && r == tb);
+                    if left.is_some() || !same {
+                        *found = Some((wanted, tb, left));
+                    }
+                }
+                // Quick while there's no answer yet, then every few seconds: the clock's width changes
+                // with the time.
+                let answered = matches!(*TRAY_FOUND.lock().unwrap_or_else(|e| e.into_inner()), Some((h, _, _)) if h == wanted);
+                std::thread::sleep(std::time::Duration::from_millis(if answered { 3000 } else { 250 }));
+            }
+        });
+    });
+    *TRAY_FOUND.lock().unwrap_or_else(|e| e.into_inner())
 }

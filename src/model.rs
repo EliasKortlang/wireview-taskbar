@@ -157,15 +157,23 @@ pub fn display_labels(displays: &[(u8, Option<String>, bool)]) -> Vec<(u8, Strin
     list
 }
 
+/// How long the chosen display's taskbar must be gone before the widget moves to the main taskbar.
+pub const MISSING_TASKBAR_MS: u64 = 3000;
+
 /// Which taskbar shows the widget: the one on display `wanted` (0: the main one), or the main one when
-/// that display has no taskbar (unplugged, or Windows shows the taskbar on the main display only).
+/// that display has had no taskbar for a while (unplugged, or Windows shows the taskbar on the main
+/// display only). Until then none, so a moment of Explorer not listing it doesn't make the widget jump.
 /// `taskbars`: each taskbar's display number and whether it's the main taskbar.
-pub fn choose_taskbar(wanted: u8, taskbars: &[(u8, bool)]) -> Option<usize> {
+pub fn choose_taskbar(wanted: u8, taskbars: &[(u8, bool)], wanted_missing_ms: u64) -> Option<usize> {
     let main = taskbars.iter().position(|t| t.1);
     if wanted == 0 {
         return main;
     }
-    taskbars.iter().position(|t| t.0 == wanted).or(main)
+    match taskbars.iter().position(|t| t.0 == wanted) {
+        Some(i) => Some(i),
+        None if wanted_missing_ms >= MISSING_TASKBAR_MS => main,
+        None => None,
+    }
 }
 
 /// Light or dark for the menu, hover box and windows: Windows' own setting unless chosen here.
@@ -573,15 +581,22 @@ pub fn covers(window: Rect, monitor: Rect) -> bool {
     window.left <= monitor.left && window.top <= monitor.top && window.right >= monitor.right && window.bottom >= monitor.bottom
 }
 
-/// Whether to get out of the way of a full-screen app. Uses Windows' own verdict
-/// (2 full-screen app, 3 Direct3D full screen, 4 presentation mode), but only when the window in front
-/// is on the taskbar's screen and covers it: the verdict is system-wide, so a full-screen video on
-/// another screen must not hide the widget. Without a verdict, covering the screen is enough.
-pub fn hide_for_fullscreen(notification_state: Option<i32>, on_taskbar_monitor: bool, covers_monitor: bool) -> bool {
-    if !on_taskbar_monitor || !covers_monitor {
-        return false;
-    }
-    notification_state.is_none_or(|q| (2..=4).contains(&q))
+/// Whether to get out of the way of a full-screen app: `over_taskbar` is the window on top of the
+/// taskbar (none when the taskbar itself is on top). When it covers the whole screen the taskbar is out
+/// of sight, so the widget goes too. Windows' own full-screen verdict isn't used: it misses video players
+/// such as Plex, and it's one answer for all screens.
+pub fn hides_taskbar(over_taskbar: Option<Rect>, monitor: Rect) -> bool {
+    over_taskbar.is_some_and(|r| covers(r, monitor))
+}
+
+/// Where the clock and tray icons start, from the taskbar's parts (their positions on screen): the
+/// leftmost one that lies on the taskbar. Pop-ups above it and empty parts don't count.
+pub fn tray_left_of(parts: &[Rect], taskbar: Rect) -> Option<i32> {
+    parts
+        .iter()
+        .filter(|r| r.right > r.left && r.left >= taskbar.left && r.right <= taskbar.right && r.top >= taskbar.top && r.bottom <= taskbar.bottom)
+        .map(|r| r.left)
+        .min()
 }
 
 #[cfg(test)]
@@ -638,12 +653,33 @@ mod tests {
     fn widget_goes_to_the_chosen_taskbar_or_else_the_main_one() {
         // (display number, is the main taskbar)
         let bars = [(2, true), (1, false), (3, false)];
-        assert_eq!(choose_taskbar(0, &bars), Some(0));
-        assert_eq!(choose_taskbar(1, &bars), Some(1));
-        assert_eq!(choose_taskbar(3, &bars), Some(2));
-        assert_eq!(choose_taskbar(2, &bars), Some(0)); // the main display chosen by number
-        assert_eq!(choose_taskbar(7, &bars), Some(0)); // unplugged: back to the main taskbar
-        assert_eq!(choose_taskbar(1, &[]), None);
+        assert_eq!(choose_taskbar(0, &bars, 0), Some(0));
+        assert_eq!(choose_taskbar(1, &bars, 0), Some(1));
+        assert_eq!(choose_taskbar(3, &bars, 0), Some(2));
+        assert_eq!(choose_taskbar(2, &bars, 0), Some(0)); // the main display chosen by number
+        assert_eq!(choose_taskbar(7, &bars, 10_000), Some(0)); // unplugged: back to the main taskbar
+        assert_eq!(choose_taskbar(1, &[], 10_000), None);
+    }
+
+    #[test]
+    fn a_taskbar_missing_for_a_moment_does_not_send_the_widget_to_the_main_one() {
+        // Explorer briefly not listing the other display's taskbar must not make the widget jump.
+        let main_only = [(2, true)];
+        assert_eq!(choose_taskbar(1, &main_only, 0), None);
+        assert_eq!(choose_taskbar(1, &main_only, MISSING_TASKBAR_MS - 1), None);
+        assert_eq!(choose_taskbar(1, &main_only, MISSING_TASKBAR_MS), Some(0));
+    }
+
+    #[test]
+    fn the_clock_area_starts_at_its_leftmost_part_inside_the_taskbar() {
+        let taskbar = Rect { left: -2560, top: 1380, right: 0, bottom: 1440 };
+        let clock = Rect { left: -117, top: 1380, right: -12, bottom: 1440 };
+        let bell = Rect { left: -150, top: 1384, right: -120, bottom: 1436 };
+        // The clock's pop-up calendar sits above the taskbar; an empty element has no width.
+        let flyout = Rect { left: -400, top: 700, right: 0, bottom: 1370 };
+        let empty = Rect { left: -2000, top: 1380, right: -2000, bottom: 1440 };
+        assert_eq!(tray_left_of(&[clock, flyout, bell, empty], taskbar), Some(-150));
+        assert_eq!(tray_left_of(&[flyout], taskbar), None);
     }
 
     #[test]
@@ -777,13 +813,17 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_rules() {
-        assert!(hide_for_fullscreen(Some(2), true, true));
-        assert!(hide_for_fullscreen(Some(3), true, true));
-        assert!(!hide_for_fullscreen(Some(5), true, true)); // maximized, not full screen
-        assert!(!hide_for_fullscreen(Some(2), false, true)); // other screen
-        assert!(!hide_for_fullscreen(Some(2), true, false)); // small window in front
-        assert!(hide_for_fullscreen(None, true, true));
+    fn hides_only_behind_a_window_that_covers_the_taskbar_and_the_screen() {
+        // A video player in full screen on top of the taskbar, even when Windows doesn't call it
+        // full screen (Plex): hide.
+        assert!(hides_taskbar(Some(MONITOR), MONITOR));
+        // A maximized window stops above the taskbar; the taskbar itself or nothing at all: stay.
+        let maximized = Rect { left: -9, top: -9, right: 2569, bottom: 1389 };
+        assert!(!hides_taskbar(Some(maximized), MONITOR));
+        assert!(!hides_taskbar(None, MONITOR));
+        // A full-screen window on the other screen doesn't cover this one.
+        let other = Rect { left: -2560, top: 0, right: 0, bottom: 1440 };
+        assert!(!hides_taskbar(Some(other), MONITOR));
         assert!(covers(MONITOR, MONITOR));
         assert!(!covers(Rect { bottom: 1380, ..MONITOR }, MONITOR));
     }

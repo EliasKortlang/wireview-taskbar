@@ -25,7 +25,28 @@ fn items() -> Vec<Item> {
     ]
 }
 
+thread_local! {
+    static OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the menu open until dropped; None if it already is (a second click while it's open).
+struct Open;
+
+impl Open {
+    fn claim() -> Option<Open> {
+        (!OPEN.replace(true)).then_some(Open)
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.set(false);
+    }
+}
+
 pub fn show(hwnd: HWND) {
+    // Clicks can arrive while the menu is up; one menu at a time.
+    let Some(_open) = Open::claim() else { return };
     let Some((scale, theme)) = with_app(|app| {
         app.hide_tip();
         app.menu_open = true;
@@ -68,6 +89,15 @@ pub fn show(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_menu_at_a_time() {
+        let first = Open::claim();
+        assert!(first.is_some());
+        assert!(Open::claim().is_none());
+        drop(first);
+        assert!(Open::claim().is_some());
+    }
 
     #[test]
     fn short_like_other_apps() {
