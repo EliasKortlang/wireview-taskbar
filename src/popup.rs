@@ -96,6 +96,28 @@ struct Level {
     hover: Option<usize>,
     /// Submenus list choices: they get a check column before the icons.
     checks: bool,
+    /// For a submenu: the row of the parent menu it belongs to.
+    parent_row: Option<usize>,
+}
+
+/// What resting on a row does, after the short pause Windows menus have.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Settle {
+    /// Open this row's submenu.
+    Open(usize, usize),
+    /// Close the submenus below this menu.
+    Close(usize),
+}
+
+const SETTLE_TIMER: usize = 1;
+
+/// How long the mouse must rest on a row before its submenu opens, as set in Windows.
+fn settle_delay() -> u32 {
+    let mut ms: u32 = 400;
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETMENUSHOWDELAY, 0, Some(&mut ms as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    ms.min(400)
 }
 
 struct Menu {
@@ -181,6 +203,8 @@ pub fn track(owner: HWND, items: Vec<Item>, scale: f32, dark: bool) -> Option<u3
     let mut chosen = None;
     let mut msg = MSG::default();
     let start_fg = unsafe { GetForegroundWindow() };
+    let delay = settle_delay();
+    let mut pending: Option<Settle> = None;
     loop {
         unsafe {
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -189,7 +213,27 @@ pub fn track(owner: HWND, items: Vec<Item>, scale: f32, dark: bool) -> Option<u3
             }
         }
         match msg.message {
-            WM_MOUSEMOVE => menu.mouse_moved(),
+            WM_MOUSEMOVE => {
+                let next = menu.hover(menu.hit());
+                if next != pending {
+                    pending = next;
+                    unsafe {
+                        if pending.is_some() {
+                            SetTimer(root, SETTLE_TIMER, delay, None);
+                        } else {
+                            let _ = KillTimer(root, SETTLE_TIMER);
+                        }
+                    }
+                }
+            }
+            WM_TIMER if msg.hwnd == root && msg.wParam.0 == SETTLE_TIMER => {
+                unsafe {
+                    let _ = KillTimer(root, SETTLE_TIMER);
+                }
+                if let Some(s) = pending.take() {
+                    menu.settle(s);
+                }
+            }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => {
                 if menu.hit().is_none() {
                     break; // a click outside closes the menu
@@ -332,7 +376,7 @@ impl Menu {
                 hwnd
             }
         };
-        self.levels.push(Level { items, hwnd, canvas, rect: Rect { left: x, top: y, right: x + box_w, bottom: y + box_h }, hover: None, checks });
+        self.levels.push(Level { items, hwnd, canvas, rect: Rect { left: x, top: y, right: x + box_w, bottom: y + box_h }, hover: None, checks, parent_row: None });
         let index = self.levels.len() - 1;
         self.draw(index);
         if !self.offscreen {
@@ -406,22 +450,39 @@ impl Menu {
         }
     }
 
-    fn mouse_moved(&mut self) {
-        let Some((level, index)) = self.hit() else {
+    /// The mouse is over a row (or no row). Highlights it and says what should happen if it rests there.
+    fn hover(&mut self, hit: Option<(usize, usize)>) -> Option<Settle> {
+        let Some((level, index)) = hit else {
             // Off the menus: an open submenu keeps its parent row highlighted; otherwise clear it.
-            let last = self.levels.len() - 1;
-            if last == 0 {
+            if self.levels.len() == 1 {
                 self.set_hover(0, None);
             }
-            return;
+            return None;
         };
+        if let Some(row) = self.levels[level].parent_row {
+            self.set_hover(level - 1, Some(row)); // back in a submenu: its row lights up again
+        }
         self.set_hover(level, Some(index));
-        let opens_submenu = matches!(self.levels[level].items[index].action, Action::Submenu(_));
-        let already_open = self.levels.len() > level + 1 && self.levels[level].hover == Some(index);
-        if opens_submenu && !already_open {
-            self.open_submenu(level, index, false);
-        } else if !opens_submenu {
-            self.close_from(level + 1);
+        let open_child = if self.levels.len() > level + 1 { self.levels[level + 1].parent_row } else { None };
+        if open_child == Some(index) {
+            return None; // this row's submenu is already open
+        }
+        if matches!(self.levels[level].items[index].action, Action::Submenu(_)) {
+            Some(Settle::Open(level, index))
+        } else if open_child.is_some() {
+            Some(Settle::Close(level))
+        } else {
+            None
+        }
+    }
+
+    fn settle(&mut self, s: Settle) {
+        match s {
+            Settle::Open(level, index) if level < self.levels.len() && self.levels[level].hover == Some(index) => {
+                self.open_submenu(level, index, false)
+            }
+            Settle::Close(level) if level < self.levels.len() => self.close_from(level + 1),
+            _ => {}
         }
     }
 
@@ -431,7 +492,11 @@ impl Menu {
         self.set_hover(level, Some(index));
         let row_top = self.row_tops(level)[index];
         let parent = self.levels[level].rect;
-        if self.open(items, Anchor::Beside(parent, row_top), true).is_some() && select_first {
+        if self.open(items, Anchor::Beside(parent, row_top), true).is_some() {
+            let last = self.levels.len() - 1;
+            self.levels[last].parent_row = Some(index);
+        }
+        if select_first && self.levels.len() == level + 2 {
             let last = self.levels.len() - 1;
             self.set_hover(last, Some(0));
         }
@@ -632,6 +697,42 @@ mod tests {
         assert!(m.levels[1].rect.left >= m.levels[0].rect.right - 4);
         assert_eq!(m.levels[1].rect.top, m.row_tops(0)[1] - m.pad_top() as i32); // first choice lines up with its row
         assert!(m.levels[1].checks);
+    }
+
+    #[test]
+    fn hovering_switches_between_submenus() {
+        let mut m = offscreen(1.0);
+        m.open(sample(), Anchor::Point(POINT { x: 500, y: 900 }), false).unwrap();
+        let rest = |m: &mut Menu, level, index| {
+            if let Some(s) = m.hover(Some((level, index))) {
+                m.settle(s);
+            }
+        };
+        rest(&mut m, 0, 1); // Text weight
+        assert_eq!(m.levels.len(), 2);
+        assert_eq!(m.levels[1].items.len(), 3);
+        rest(&mut m, 0, 0); // Style: its submenu replaces Text weight's
+        assert_eq!(m.levels.len(), 2);
+        assert_eq!(m.levels[1].items.len(), 0);
+        rest(&mut m, 0, 2); // Start with Windows: no submenu
+        assert_eq!(m.levels.len(), 1);
+    }
+
+    #[test]
+    fn passing_over_a_row_does_not_open_it() {
+        let mut m = offscreen(1.0);
+        m.open(sample(), Anchor::Point(POINT { x: 500, y: 900 }), false).unwrap();
+        if let Some(s) = m.hover(Some((0, 1))) {
+            m.settle(s);
+        }
+        // Heading into the open submenu crosses Style; when the mouse arrives in the submenu,
+        // the pending switch to Style is dropped.
+        let crossing = m.hover(Some((0, 0)));
+        assert!(crossing.is_some());
+        assert_eq!(m.hover(Some((1, 0))), None);
+        assert_eq!(m.levels[0].hover, Some(1)); // its row lights up again
+        assert_eq!(m.levels.len(), 2);
+        assert_eq!(m.levels[1].items.len(), 3);
     }
 
     #[test]
