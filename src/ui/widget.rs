@@ -164,12 +164,16 @@ pub fn run(demo_imbalance: bool) {
         if settings.tray_icon {
             tray::add(hwnd);
         }
+        WIDGET.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
         SetTimer(hwnd, TIMER_LAYOUT, 250, None);
         SetTimer(hwnd, TIMER_AUTO_UPDATE, AUTO_UPDATE_FIRST_MS, None);
         // Clicking the taskbar brings it in front of the widget: react to that at once, and to any
         // change in window order, instead of waiting for the next check. Waiting shows as a blink.
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
         SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, None, Some(on_reorder), 0, 0, WINEVENT_OUTOFCONTEXT);
+        // A window going full screen (or back) and the tray changing width: follow at once, like the
+        // taskbar's own buttons, instead of at the next check.
+        SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_location), 0, 0, WINEVENT_OUTOFCONTEXT);
         with_app(|app| app.update_placement());
         start_reader(hwnd);
 
@@ -202,6 +206,7 @@ fn start_reader(hwnd: HWND) {
 }
 
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    tray_poke();
     with_app(|app| {
         app.update_placement();
         // Explorer may raise itself again a moment later.
@@ -211,7 +216,28 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
 
 unsafe extern "system" fn on_reorder(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
     with_app(|app| {
-        if app.shown && !app.menu_open && win::is_above(app.taskbar, app.hwnd) {
+        // Also when a window comes over the taskbar: then the widget goes with it.
+        if !app.menu_open {
+            app.update_placement();
+        }
+    });
+}
+
+unsafe extern "system" fn on_location(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || hwnd.is_invalid() {
+        return; // the mouse pointer, a caret, a part of a window
+    }
+    with_app(|app| {
+        if app.menu_open || hwnd == app.hwnd {
+            return;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if root == app.taskbar {
+            app.update_placement(); // the tray got wider or narrower
+        } else if root == hwnd && (!app.shown || win::rect_of(hwnd).is_some_and(|r| win::monitor_rect(win::monitor_of(hwnd), false).is_some_and(|m| covers(r, m)))) {
+            // Full screen now, or perhaps no longer: Windows also shows or hides the Do Not Disturb
+            // bell next to the clock then.
+            tray_poke();
             app.update_placement();
         }
     });
@@ -255,8 +281,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            with_app(|app| app.hide_tip());
-            crate::system::wireview_app::open(hwnd);
+            let opens = with_app(|app| {
+                app.hide_tip();
+                app.settings.opens_app(crate::system::wireview_app::known().is_some())
+            });
+            if opens == Some(true) {
+                crate::system::wireview_app::open(hwnd);
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -724,6 +755,19 @@ pub fn paint(canvas: &mut Canvas, settings: Settings, state: &ReadingState, hist
 /// none), and which taskbar it should look at.
 static TRAY_FOUND: std::sync::Mutex<Option<(isize, Rect, Option<i32>)>> = std::sync::Mutex::new(None);
 static TRAY_WANTED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// The widget window, so the clock watcher can tell it about a change at once.
+static WIDGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static TRAY_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+static TRAY_BURST_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Something happened that can change the clock area's width (a window going full screen turns on
+/// Do Not Disturb, whose bell sits next to the clock): ask again at once and a few times right after.
+fn tray_poke() {
+    *TRAY_BURST_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    if let Some(t) = TRAY_THREAD.get() {
+        t.unpark();
+    }
+}
 
 /// Asks for a taskbar's clock position and gives the last answer. The question goes to UI Automation
 /// on a thread of its own: it waits on Explorer, and waiting on the widget's own thread let clicks and
@@ -733,7 +777,7 @@ fn tray_watch(taskbar: HWND) -> Option<(isize, Rect, Option<i32>)> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     TRAY_WANTED.store(taskbar.0 as isize, std::sync::atomic::Ordering::Relaxed);
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("clock".into()).spawn(|| {
+        let spawned = std::thread::Builder::new().name("clock".into()).spawn(|| {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
@@ -744,16 +788,27 @@ fn tray_watch(taskbar: HWND) -> Option<(isize, Rect, Option<i32>)> {
                     let left = tray_left_of(&win::tray_parts(taskbar), tb);
                     let mut found = TRAY_FOUND.lock().unwrap_or_else(|e| e.into_inner());
                     let same = matches!(*found, Some((h, r, _)) if h == wanted && r == tb);
+                    let changed = *found != Some((wanted, tb, left));
                     if left.is_some() || !same {
                         *found = Some((wanted, tb, left));
+                        if changed {
+                            let widget = HWND(WIDGET.load(std::sync::atomic::Ordering::Relaxed) as *mut _);
+                            unsafe {
+                                let _ = PostMessageW(widget, WM_TIMER, WPARAM(TIMER_LAYOUT), LPARAM(0));
+                            }
+                        }
                     }
                 }
-                // Quick while there's no answer yet, then every few seconds: the clock's width changes
-                // with the time.
+                // Quick while there's no answer yet or just after a poke, else every few seconds: the
+                // clock's width changes with the time.
                 let answered = matches!(*TRAY_FOUND.lock().unwrap_or_else(|e| e.into_inner()), Some((h, _, _)) if h == wanted);
-                std::thread::sleep(std::time::Duration::from_millis(if answered { 3000 } else { 250 }));
+                let burst = TRAY_BURST_UNTIL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| std::time::Instant::now() < t);
+                std::thread::park_timeout(std::time::Duration::from_millis(if burst { 150 } else if answered { 3000 } else { 250 }));
             }
         });
+        if let Ok(handle) = spawned {
+            let _ = TRAY_THREAD.set(handle.thread().clone());
+        }
     });
     *TRAY_FOUND.lock().unwrap_or_else(|e| e.into_inner())
 }

@@ -135,7 +135,7 @@ impl Tip {
         // Windows draws the blurred box's shadow and edge itself.
         let shadow = if self.blurred { 0 } else { px(6.0, scale) };
         let fill = if self.blurred { self.opacity.min(100) as f32 / 100.0 } else { 1.0 };
-        let radius = px(6.0, scale) as f32;
+        let radius = px(8.0, scale) as f32; // a flyout's corners in Windows 11
 
         let mut text_w: f32 = 0.0;
         let mut line_h: f32 = self.canvas.measure("Wire", TEXT_FONT, 400, font).1;

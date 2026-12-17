@@ -49,7 +49,7 @@ const INFO_LABEL: f32 = 92.0; // the narrowest the color names' column in the in
 const BUTTON_H: f32 = 32.0;
 const COMBO_W: f32 = 200.0;
 /// How many cards the page has, and the first one under the General heading.
-const CARDS: usize = 17;
+const CARDS: usize = 18;
 const FIRST_GENERAL: usize = 9;
 /// Moves the page a little at a time after a turn of the mouse wheel.
 const SCROLL_TIMER: usize = 7;
@@ -76,6 +76,7 @@ enum Hit {
     Display,
     Browse,
     Download,
+    DoubleClick,
     Notify,
     TestAlarm,
     Autostart,
@@ -602,6 +603,7 @@ fn act(hwnd: HWND, hit: Hit) {
             let Some(v) = view() else { return };
             let colors = color_choices(v.settings.warning_rgb(), v.settings.custom);
             let warnings = warning_choices(v.settings.color.rgb(v.taskbar), v.settings.warning_custom);
+            let linked = app_path().is_some();
             change(|s| match hit {
                 Hit::Style(i) => s.style = Style::ALL[i],
                 Hit::Swatch(i) => {
@@ -624,6 +626,7 @@ fn act(hwnd: HWND, hit: Hit) {
                 Hit::AutoUpdate => s.auto_update = !s.auto_update,
                 Hit::TrayIcon => s.tray_icon = !s.tray_icon,
                 Hit::DotGraph => s.dot_graph = !s.dot_graph,
+                Hit::DoubleClick => s.double_click = Some(!s.opens_app(linked)),
                 Hit::Notify => s.notify = !s.notify,
                 _ => {}
             })
@@ -832,7 +835,7 @@ impl Window {
 
         // The cards with a label and controls: (card, icon, label, hint, the controls' width). The
         // controls go under the label when they don't fit beside it.
-        let rows: [(usize, &str, &str, Option<&str>, f32); 13] = [
+        let rows: [(usize, &str, &str, Option<&str>, f32); 14] = [
             (2, "\u{E8FD}", t.second_line, Some(t.second_line_hint), second_w),
             (5, "\u{E8DD}", t.text_weight, None, weight_w),
             (6, "\u{E706}", t.theme, Some(t.theme_hint), theme_w),
@@ -841,11 +844,12 @@ impl Window {
             (9, "\u{E774}", t.language, None, language_w),
             (10, "\u{E7F4}", t.display, Some(display_hint), display_w),
             (11, "\u{E8E5}", t.wireview_app, Some(app_text.as_str()), download_w + u(8.0) + browse_w),
-            (12, "\u{EA8F}", t.alarm_notification, Some(t.alarm_hint), test_w + u(16.0) + toggle_w),
-            (13, "\u{E7E8}", t.start_with_windows, Some(t.start_hint), toggle_w),
-            (14, "\u{E7C4}", t.tray_icon, Some(t.tray_icon_hint), toggle_w),
-            (15, "\u{E777}", t.update_auto, Some(t.update_auto_hint), toggle_w),
-            (16, "\u{E946}", version.as_str(), (!status.is_empty()).then_some(status.as_str()), check_w),
+            (12, "\u{E8B0}", t.double_click, Some(t.double_click_hint), toggle_w),
+            (13, "\u{EA8F}", t.alarm_notification, Some(t.alarm_hint), test_w + u(16.0) + toggle_w),
+            (14, "\u{E7E8}", t.start_with_windows, Some(t.start_hint), toggle_w),
+            (15, "\u{E7C4}", t.tray_icon, Some(t.tray_icon_hint), toggle_w),
+            (16, "\u{E777}", t.update_auto, Some(t.update_auto_hint), toggle_w),
+            (17, "\u{E946}", version.as_str(), (!status.is_empty()).then_some(status.as_str()), check_w),
         ];
         let mut under = [false; CARDS];
         let mut controls_w = [0.0f32; CARDS];
@@ -896,6 +900,7 @@ impl Window {
             row_h(14),
             row_h(15),
             row_h(16),
+            row_h(17),
         ];
         // Page title and the info box, then two groups under headings: Appearance (cards 1-8) and
         // General (9-16).
@@ -1138,31 +1143,36 @@ impl Window {
         let download_x = anchor(11).0 - browse_w - u(8.0) - download_w;
         push_button(c, &mut targets, Hit::Download, t.download, Some("\u{E896}"), download_x, button_y(11), download_w);
 
-        // 12. The alarm as a Windows notification, with a test.
+        // 12. Whether a double-click opens that app.
         card_box(c, 12);
-        label(c, 12, rows[8].1, t.alarm_notification, Some(t.alarm_hint));
-        let toggle_left = toggle(c, &mut targets, 12, v.settings.notify, Hit::Notify);
-        push_button(c, &mut targets, Hit::TestAlarm, t.send_test, None, toggle_left - u(16.0) - test_w, button_y(12), test_w);
+        label(c, 12, rows[8].1, t.double_click, Some(t.double_click_hint));
+        toggle(c, &mut targets, 12, v.settings.opens_app(self.app_path.is_some()), Hit::DoubleClick);
+
+        // 12. The alarm as a Windows notification, with a test.
+        card_box(c, 13);
+        label(c, 13, rows[9].1, t.alarm_notification, Some(t.alarm_hint));
+        let toggle_left = toggle(c, &mut targets, 13, v.settings.notify, Hit::Notify);
+        push_button(c, &mut targets, Hit::TestAlarm, t.send_test, None, toggle_left - u(16.0) - test_w, button_y(13), test_w);
 
         // 13. Start with Windows.
-        card_box(c, 13);
-        label(c, 13, rows[9].1, t.start_with_windows, Some(t.start_hint));
-        toggle(c, &mut targets, 13, v.autostart, Hit::Autostart);
+        card_box(c, 14);
+        label(c, 14, rows[10].1, t.start_with_windows, Some(t.start_hint));
+        toggle(c, &mut targets, 14, v.autostart, Hit::Autostart);
 
         // 14. The icon under "Show hidden icons".
-        card_box(c, 14);
-        label(c, 14, rows[10].1, t.tray_icon, Some(t.tray_icon_hint));
-        toggle(c, &mut targets, 14, v.settings.tray_icon, Hit::TrayIcon);
+        card_box(c, 15);
+        label(c, 15, rows[11].1, t.tray_icon, Some(t.tray_icon_hint));
+        toggle(c, &mut targets, 15, v.settings.tray_icon, Hit::TrayIcon);
 
         // 15. Automatic updates.
-        card_box(c, 15);
-        label(c, 15, rows[11].1, t.update_auto, Some(t.update_auto_hint));
-        toggle(c, &mut targets, 15, v.settings.auto_update, Hit::AutoUpdate);
+        card_box(c, 16);
+        label(c, 16, rows[12].1, t.update_auto, Some(t.update_auto_hint));
+        toggle(c, &mut targets, 16, v.settings.auto_update, Hit::AutoUpdate);
 
         // 16. Version and "Check for updates".
-        card_box(c, 16);
-        label(c, 16, rows[12].1, &version, (!status.is_empty()).then_some(status.as_str()));
-        push_button(c, &mut targets, Hit::CheckNow, t.menu_check_updates, Some("\u{E895}"), anchor(16).0 - check_w, button_y(16), check_w);
+        card_box(c, 17);
+        label(c, 17, rows[13].1, &version, (!status.is_empty()).then_some(status.as_str()));
+        push_button(c, &mut targets, Hit::CheckNow, t.menu_check_updates, Some("\u{E895}"), anchor(17).0 - check_w, button_y(17), check_w);
         self.opacity = opacity_track;
 
         // The "More colors" panel: a Windows 11 dialog over the dimmed page.
