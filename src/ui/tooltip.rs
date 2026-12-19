@@ -1,6 +1,6 @@
 //! The hover box, drawn like Windows 11's: rounded, soft shadow, in the taskbar's light or dark mode.
 
-use crate::model::{graph_lines, graph_top, hover_anchor_x, hover_bar_heights, number, px, Rect, Rgb, RED};
+use crate::model::{graph_lines, graph_top, hover_anchor_x, hover_bar_heights, number, px, Rect, Rgb, Theme, RED};
 use crate::ui::render::{color, Align, Canvas, TEXT_FONT};
 use crate::system::win;
 use windows::core::w;
@@ -58,7 +58,7 @@ pub struct Tip {
     /// How much of the box's own color lies over the blur, in percent.
     pub opacity: u8,
     /// The light or dark look the blur was last given.
-    look: Option<bool>,
+    look: Option<Theme>,
 }
 
 impl Drop for Tip {
@@ -90,13 +90,13 @@ impl Tip {
     }
 
     /// Shows the box above the widget, centred on the mouse (or the widget's nearest edge).
-    pub fn show(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, widget: Rect, dark: bool) {
+    pub fn show(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, widget: Rect, theme: Theme) {
         let mut cursor = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
         }
         self.anchor = Some((widget, hover_anchor_x(widget, cursor.x)));
-        self.draw(lines, graph, scale, dark);
+        self.draw(lines, graph, scale, theme);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -105,9 +105,9 @@ impl Tip {
     }
 
     /// New values while it's open.
-    pub fn update(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, dark: bool) {
+    pub fn update(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, theme: Theme) {
         if self.shown {
-            self.draw(lines, graph, scale, dark);
+            self.draw(lines, graph, scale, theme);
         }
     }
 
@@ -123,9 +123,12 @@ impl Tip {
         self.shown = false;
     }
 
-    fn draw(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, dark: bool) {
+    fn draw(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, theme: Theme) {
         let Some((widget, cursor_x)) = self.anchor else { return };
-        let (background, border, ink) = if dark {
+        let dark = theme.dark;
+        let (background, border, ink) = if let Some(c) = theme.contrast {
+            (c.window, c.text, c.text)
+        } else if dark {
             (Rgb(44, 44, 44), Rgb(70, 70, 70), Rgb(255, 255, 255))
         } else {
             (Rgb(249, 249, 249), Rgb(229, 229, 229), Rgb(26, 26, 26))
@@ -134,7 +137,10 @@ impl Tip {
         let (pad_x, pad_y) = (px(9.0, scale) as f32, px(6.0, scale) as f32);
         // Windows draws the blurred box's shadow and edge itself.
         let shadow = if self.blurred { 0 } else { px(6.0, scale) };
-        let fill = if self.blurred { self.opacity.min(100) as f32 / 100.0 } else { 1.0 };
+        // A contrast theme wants its own solid background, and nothing faint in the graph.
+        let solid = theme.contrast.is_some();
+        let faint = |alpha: f32| color(ink, if solid { 1.0 } else { alpha });
+        let fill = if self.blurred && !solid { self.opacity.min(100) as f32 / 100.0 } else { 1.0 };
         let radius = px(8.0, scale) as f32; // a flyout's corners in Windows 11
 
         let mut text_w: f32 = 0.0;
@@ -202,15 +208,15 @@ impl Tip {
                     self.canvas.fill_round_rect(x, bars_y, bar_w, bars_h, radius, color(ink, 0.08));
                     self.canvas.fill_round_rect(x, bars_y + bars_h - h, bar_w, *h, radius.min(h / 2.0), bar_color);
                     let label = number(now[i], 1, &g.sep);
-                    self.canvas.text(&label, TEXT_FONT, 400, font, gx + slot * i as f32, bars_y + bars_h + px(4.0, scale) as f32, slot, line_h, Align::Center, color(ink, 0.8));
+                    self.canvas.text(&label, TEXT_FONT, 400, font, gx + slot * i as f32, bars_y + bars_h + px(4.0, scale) as f32, slot, line_h, Align::Center, faint(0.8));
                 }
             }
             // The last minute, unless it is turned off.
             if g.chart {
                 let cap_y = bars_y + bars_block;
-                let faint = color(ink, 0.45);
-                self.canvas.text(crate::lang::t().graph_caption, TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Left, faint);
-                self.canvas.text(&format!("{} A", top), TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Right, faint);
+                let caption = faint(0.45);
+                self.canvas.text(crate::lang::t().graph_caption, TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Left, caption);
+                self.canvas.text(&format!("{} A", top), TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Right, caption);
                 let gy = cap_y + line_h;
                 // Grid: the bottom (0 A) and halfway.
                 self.canvas.fill_round_rect(gx, gy + graph_h - 1.0, graph_w, 1.0, 0.0, color(ink, 0.18));
@@ -225,7 +231,7 @@ impl Tip {
                         continue;
                     }
                     for run in runs {
-                        self.canvas.polyline(run, gx, gy, color(ink, 0.35), line_w);
+                        self.canvas.polyline(run, gx, gy, faint(0.35), line_w);
                     }
                 }
                 if let Some(i) = hi {
@@ -244,10 +250,10 @@ impl Tip {
             return;
         }
         unsafe {
-            if self.look != Some(dark) {
-                crate::ui::popup::system_look(self.hwnd, dark);
+            if self.look != Some(theme) {
+                crate::ui::popup::system_look(self.hwnd, theme);
                 SendMessageW(self.hwnd, WM_NCACTIVATE, WPARAM(1), LPARAM(0));
-                self.look = Some(dark);
+                self.look = Some(theme);
             }
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.canvas.dc().0 as isize);
             let _ = SetWindowPos(self.hwnd, None, box_x, box_y, box_w, box_h, SWP_NOZORDER | SWP_NOACTIVATE);

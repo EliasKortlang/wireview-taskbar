@@ -217,6 +217,30 @@ impl ThemeMode {
 pub struct Theme {
     pub dark: bool,
     pub accent: Rgb,
+    /// The colors of a Windows contrast theme, while one is on: they replace all others.
+    pub contrast: Option<Contrast>,
+}
+
+/// What a Windows contrast theme colors, as chosen in Settings > Accessibility > Contrast themes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Contrast {
+    pub window: Rgb,
+    pub text: Rgb,
+    pub highlight: Rgb,
+    pub highlight_text: Rgb,
+    pub button: Rgb,
+    pub button_text: Rgb,
+    pub disabled: Rgb,
+}
+
+impl Contrast {
+    /// The look a contrast theme makes: dark or light by its own background, with its highlight color
+    /// as the accent.
+    pub fn theme(self) -> Theme {
+        let Rgb(r, g, b) = self.window;
+        let dark = 299 * r as u32 + 587 * g as u32 + 114 * b as u32 <= 128_000;
+        Theme { dark, accent: self.highlight, contrast: Some(self) }
+    }
 }
 
 /// The looks. BarsHighest is the default.
@@ -581,12 +605,13 @@ pub fn covers(window: Rect, monitor: Rect) -> bool {
     window.left <= monitor.left && window.top <= monitor.top && window.right >= monitor.right && window.bottom >= monitor.bottom
 }
 
-/// Whether to get out of the way of a full-screen app: `over_taskbar` is the window on top of the
-/// taskbar (none when the taskbar itself is on top). When it covers the whole screen the taskbar is out
-/// of sight, so the widget goes too. Windows' own full-screen verdict isn't used: it misses video players
+/// Whether to get out of the way of a full-screen app: `over_taskbar` are the windows on top of the
+/// taskbar, looked for at a few places along it (none where the taskbar itself is on top). When one
+/// covers the whole screen the taskbar is out of sight, so the widget goes too, also when something
+/// small, such as a game's overlay, lies over that window. Windows' own full-screen verdict isn't used: it misses video players
 /// such as Plex, and it's one answer for all screens.
-pub fn hides_taskbar(over_taskbar: Option<Rect>, monitor: Rect) -> bool {
-    over_taskbar.is_some_and(|r| covers(r, monitor))
+pub fn hides_taskbar(over_taskbar: &[Rect], monitor: Rect) -> bool {
+    over_taskbar.iter().any(|r| covers(*r, monitor))
 }
 
 /// Where the clock and tray icons start, from the taskbar's parts (their positions on screen): the
@@ -708,7 +733,7 @@ mod tests {
 
     #[test]
     fn colors() {
-        let dark = Theme { dark: true, accent: Rgb(76, 194, 255) };
+        let dark = Theme { dark: true, accent: Rgb(76, 194, 255), contrast: None };
         assert_eq!(bar_color(BarColor::Blue, false, true, dark, RED), BLUE);
         assert_eq!(bar_color(BarColor::White, false, true, dark, RED), WHITE);
         assert_eq!(bar_color(BarColor::Accent, false, true, dark, RED), Rgb(76, 194, 255));
@@ -722,7 +747,7 @@ mod tests {
 
     #[test]
     fn the_warning_color_takes_the_place_of_red() {
-        let dark = Theme { dark: true, accent: Rgb(76, 194, 255) };
+        let dark = Theme { dark: true, accent: Rgb(76, 194, 255), contrast: None };
         let orange = Rgb(0xFF, 0x8C, 0x00);
         assert_eq!(bar_color(BarColor::Blue, true, true, dark, orange), orange);
         assert_eq!(text_color(true, true, dark, orange), orange);
@@ -756,7 +781,7 @@ mod tests {
 
     #[test]
     fn light_taskbar_gets_dark_text_like_the_clock() {
-        let light = Theme { dark: false, accent: Rgb(0, 95, 184) };
+        let light = Theme { dark: false, accent: Rgb(0, 95, 184), contrast: None };
         assert_eq!(text_color(false, true, light, RED), INK);
         assert_eq!(bar_color(BarColor::White, false, true, light, RED), INK); // white would vanish
         assert_eq!(bar_color(BarColor::Accent, false, true, light, RED), Rgb(0, 95, 184));
@@ -813,17 +838,37 @@ mod tests {
     }
 
     #[test]
+    fn a_contrast_theme_is_dark_or_light_by_its_own_background() {
+        let night = Contrast {
+            window: Rgb(0, 0, 0),
+            text: WHITE,
+            highlight: Rgb(0xD6, 0xB4, 0xFD),
+            highlight_text: Rgb(0x2B, 0x2B, 0x2B),
+            button: Rgb(0, 0, 0),
+            button_text: Rgb(0xFF, 0xEE, 0x32),
+            disabled: Rgb(0xA6, 0xA6, 0xA6),
+        };
+        assert_eq!(night.theme(), Theme { dark: true, accent: night.highlight, contrast: Some(night) });
+        let desert = Contrast { window: Rgb(0xFF, 0xFA, 0xEF), text: Rgb(0x3D, 0x3D, 0x3D), ..night };
+        assert!(!desert.theme().dark);
+    }
+
+    #[test]
     fn hides_only_behind_a_window_that_covers_the_taskbar_and_the_screen() {
         // A video player in full screen on top of the taskbar, even when Windows doesn't call it
         // full screen (Plex): hide.
-        assert!(hides_taskbar(Some(MONITOR), MONITOR));
+        assert!(hides_taskbar(&[MONITOR], MONITOR));
         // A maximized window stops above the taskbar; the taskbar itself or nothing at all: stay.
         let maximized = Rect { left: -9, top: -9, right: 2569, bottom: 1389 };
-        assert!(!hides_taskbar(Some(maximized), MONITOR));
-        assert!(!hides_taskbar(None, MONITOR));
+        assert!(!hides_taskbar(&[maximized], MONITOR));
+        assert!(!hides_taskbar(&[], MONITOR));
         // A full-screen window on the other screen doesn't cover this one.
         let other = Rect { left: -2560, top: 0, right: 0, bottom: 1440 };
-        assert!(!hides_taskbar(Some(other), MONITOR));
+        assert!(!hides_taskbar(&[other], MONITOR));
+        // A game with a small overlay of another program on top of it: still hide.
+        let overlay = Rect { left: 1130, top: 1380, right: 1430, bottom: 1440 };
+        assert!(hides_taskbar(&[overlay, MONITOR], MONITOR));
+        assert!(!hides_taskbar(&[overlay], MONITOR));
         assert!(covers(MONITOR, MONITOR));
         assert!(!covers(Rect { bottom: 1380, ..MONITOR }, MONITOR));
     }
@@ -939,7 +984,7 @@ mod tests {
         assert_eq!(&list[..3], &[BarColor::Blue, BarColor::White, BarColor::Accent]);
         assert!(list.contains(&BarColor::Custom(Rgb(0x88, 0x17, 0x98))));
         // Nothing that looks like the warning color or grey.
-        assert!(!list.iter().skip(3).any(|c| clashes(c.rgb(Theme { dark: true, accent: BLUE }), RED)));
+        assert!(!list.iter().skip(3).any(|c| clashes(c.rgb(Theme { dark: true, accent: BLUE, contrast: None }), RED)));
         // A color picked under "More colors" stays in the list, once.
         let own = Rgb(0x12, 0x34, 0xAB);
         let with_own = color_choices(RED, own);

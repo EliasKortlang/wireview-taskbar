@@ -145,12 +145,18 @@ pub fn tray_parts(taskbar: HWND) -> Vec<Rect> {
     parts
 }
 
-/// The window on top of the middle of a taskbar, unless that's the taskbar itself (or one of its parts).
-pub fn window_over(taskbar: HWND) -> Option<HWND> {
-    let tb = rect_of(taskbar)?;
-    let point = POINT { x: (tb.left + tb.right) / 2, y: (tb.top + tb.bottom) / 2 };
-    let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
-    (!hit.is_invalid() && hit != taskbar).then_some(hit)
+/// The windows on top of a taskbar at five places along it; not the taskbar itself (or its parts).
+pub fn windows_over(taskbar: HWND) -> Vec<HWND> {
+    let Some(tb) = rect_of(taskbar) else { return Vec::new() };
+    let mut over = Vec::new();
+    for i in 1..=5 {
+        let point = POINT { x: tb.left + tb.width() * i / 6, y: (tb.top + tb.bottom) / 2 };
+        let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+        if !hit.is_invalid() && hit != taskbar && !over.contains(&hit) {
+            over.push(hit);
+        }
+    }
+    over
 }
 
 /// True when `other` is above `window` in the z-order.
@@ -194,9 +200,37 @@ pub fn theme() -> crate::model::Theme {
     theme_with(system_dark())
 }
 
-/// The accent shades for light or dark, whatever Windows itself is set to.
+/// The colors of the Windows contrast theme, if one is on.
+fn contrast() -> Option<crate::model::Contrast> {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    let size = std::mem::size_of::<HIGHCONTRASTW>() as u32;
+    let mut info = HIGHCONTRASTW { cbSize: size, ..Default::default() };
+    let asked = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, Some(&mut info as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    if asked.is_err() || info.dwFlags.0 & HCF_HIGHCONTRASTON.0 == 0 {
+        return None;
+    }
+    let of = |index: SYS_COLOR_INDEX| {
+        let c = unsafe { GetSysColor(index) };
+        crate::model::Rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8)
+    };
+    Some(crate::model::Contrast {
+        window: of(COLOR_WINDOW),
+        text: of(COLOR_WINDOWTEXT),
+        highlight: of(COLOR_HIGHLIGHT),
+        highlight_text: of(COLOR_HIGHLIGHTTEXT),
+        button: of(COLOR_BTNFACE),
+        button_text: of(COLOR_BTNTEXT),
+        disabled: of(COLOR_GRAYTEXT),
+    })
+}
+
+/// The accent shades for light or dark, whatever Windows itself is set to. A contrast theme goes
+/// before both.
 pub fn theme_with(dark: bool) -> crate::model::Theme {
     use crate::model::{Rgb, Theme};
+    if let Some(c) = contrast() {
+        return c.theme();
+    }
     let mut palette = [0u8; 32];
     let mut size = palette.len() as u32;
     let path = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
@@ -223,7 +257,7 @@ pub fn theme_with(dark: bool) -> crate::model::Theme {
     } else {
         Rgb(0, 95, 184)
     };
-    Theme { dark, accent }
+    Theme { dark, accent, contrast: None }
 }
 
 /// The user's decimal separator ("," in Dutch).

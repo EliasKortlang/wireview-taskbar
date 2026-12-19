@@ -182,6 +182,10 @@ pub fn run(demo_imbalance: bool) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Let go of every window's drawing now. Left for Windows to clean up while the program is
+        // already closing, Direct2D crashes: the threads it waits for are gone by then.
+        crate::ui::settings_window::close();
+        drop(APP.with(|a| a.take()));
     }
 }
 
@@ -328,6 +332,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     app.render();
                 }
             });
+            // The settings window may have been told before the widget knew the new look.
+            crate::ui::settings_window::theme_changed();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_RBUTTONUP => {
@@ -385,11 +391,11 @@ impl App {
         self.render();
         let graph = self.graph();
         let lines = self.hover_lines();
-        let (scale, dark) = (self.scale, self.settings.theme.dark(self.theme.dark));
+        let (scale, theme) = (self.scale, self.ui_theme());
         let message_shown = self.message_shown;
         if let Some(tip) = self.styled_tip() {
             if tip.visible() && !message_shown {
-                tip.update(&lines, graph.as_ref(), scale, dark);
+                tip.update(&lines, graph.as_ref(), scale, theme);
             }
         }
     }
@@ -431,9 +437,9 @@ impl App {
         let lines = self.hover_lines();
         let graph = self.graph();
         self.message_shown = false;
-        let (scale, dark) = (self.scale, self.settings.theme.dark(self.theme.dark));
+        let (scale, theme) = (self.scale, self.ui_theme());
         if let Some(tip) = self.styled_tip() {
-            tip.show(&lines, graph.as_ref(), scale, bounds, dark);
+            tip.show(&lines, graph.as_ref(), scale, bounds, theme);
         }
     }
 
@@ -450,9 +456,9 @@ impl App {
         if !self.shown {
             return;
         }
-        let (scale, dark) = (self.scale, self.settings.theme.dark(self.theme.dark));
+        let (scale, theme) = (self.scale, self.ui_theme());
         if let Some(tip) = self.styled_tip() {
-            tip.show(&[text.to_string()], None, scale, bounds, dark);
+            tip.show(&[text.to_string()], None, scale, bounds, theme);
             self.message_shown = true;
         }
         unsafe {
@@ -635,8 +641,8 @@ impl App {
     /// Whether a window covers the taskbar and its whole screen (a full-screen game or video): then the
     /// taskbar is out of sight, and the widget goes too.
     fn fullscreen_app_on(&self, taskbar: HWND, monitor: Rect) -> bool {
-        let over = win::window_over(taskbar).filter(|&w| w != self.hwnd).and_then(win::rect_of);
-        hides_taskbar(over, monitor)
+        let over: Vec<Rect> = win::windows_over(taskbar).into_iter().filter(|&w| w != self.hwnd).filter_map(win::rect_of).collect();
+        hides_taskbar(&over, monitor)
     }
 
     /// Draws the current look. Nothing is drawn until the widget has a place, so it never flashes at (0,0).

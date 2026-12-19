@@ -3,6 +3,7 @@
 //! stretch with it and the page scrolls.
 
 use crate::ui::color_picker::{For, Picker};
+use crate::ui::focus::{self, Dir};
 use crate::lang::{fill, Lang};
 use crate::model::*;
 use crate::ui::popup::Item;
@@ -94,7 +95,33 @@ enum Hit {
     PickerBackdrop,
 }
 
-type Target = (Hit, f32, f32, f32, f32);
+type Target = focus::Spot<Hit>;
+
+impl Hit {
+    /// The choices that are one stop for the Tab key, with the arrow keys between them.
+    fn set(self) -> Option<u8> {
+        match self {
+            Hit::Style(_) => Some(0),
+            Hit::Swatch(_) => Some(1),
+            Hit::WarningSwatch(_) => Some(2),
+            _ => None,
+        }
+    }
+
+    fn is_toggle(self) -> bool {
+        matches!(self, Hit::Blur | Hit::DotGraph | Hit::DoubleClick | Hit::Notify | Hit::Autostart | Hit::TrayIcon | Hit::AutoUpdate)
+    }
+}
+
+/// What Enter or Space presses. In the color panel Enter means Done, unless Cancel has the focus.
+fn pressed_by_key(focus: Option<Hit>, in_picker: bool, enter: bool) -> Option<Hit> {
+    match focus {
+        Some(Hit::PickerCancel | Hit::PickerDone) => focus,
+        _ if in_picker => enter.then_some(Hit::PickerDone),
+        Some(Hit::Opacity) => None, // a slider: the arrow keys move it
+        _ => focus,
+    }
+}
 
 struct Window {
     hwnd: HWND,
@@ -124,6 +151,11 @@ struct Window {
     target: f32,
     /// The opacity slider's travel (left, width), on the page.
     opacity: (f32, f32),
+    /// The control the keyboard acts on; its ring shows once the keyboard is used, not after a click.
+    focus: Option<Hit>,
+    focus_visible: bool,
+    /// The choices that are on now, in each set.
+    chosen: Vec<Hit>,
 }
 
 thread_local! {
@@ -257,7 +289,10 @@ pub fn open() {
                 spectrum: (0.0, 0.0, 1.0, 1.0),
                 slider: (0.0, 1.0),
                 target: 0.0,
-                        opacity: (0.0, 1.0),
+                opacity: (0.0, 1.0),
+                focus: None,
+                focus_visible: false,
+                chosen: Vec::new(),
             })
         });
         apply_theme(hwnd);
@@ -271,6 +306,23 @@ pub fn open() {
 /// Redraws the window if it's open (new reading, changed setting, update status).
 pub fn refresh() {
     with(|w| w.draw());
+}
+
+/// Follows a change of Windows' look: light or dark, accent color, contrast theme.
+pub fn theme_changed() {
+    if let Some(hwnd) = with(|w| w.hwnd) {
+        apply_theme(hwnd);
+        refresh();
+    }
+}
+
+/// Closes the window if it's open.
+pub fn close() {
+    if let Some(hwnd) = with(|w| w.hwnd) {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 }
 
 const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
@@ -407,6 +459,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let (x, y) = point();
             with(|w| {
                 let hit = w.hit(x, y);
+                if hit.is_some() && hit != Some(Hit::PickerBackdrop) {
+                    w.focus = hit; // the keyboard goes on from here
+                }
+                w.focus_visible = false;
                 if let Some(p) = &mut w.picker {
                     // Clicking anywhere else ends typing in the hex box.
                     if p.typing && hit != Some(Hit::PickerHex) {
@@ -447,17 +503,35 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             LRESULT(0)
         }
-        WM_KEYDOWN if VIRTUAL_KEY(wparam.0 as u16) == VK_ESCAPE => {
-            // Escape closes the color panel first, then the window.
-            if with(|w| w.picker.take().is_some()) == Some(true) {
-                refresh();
-            } else {
-                let _ = DestroyWindow(hwnd);
+        WM_KEYDOWN => {
+            let dir = |d: Dir| {
+                with(|w| w.arrow(d));
+            };
+            match VIRTUAL_KEY(wparam.0 as u16) {
+                VK_ESCAPE => {
+                    // Escape closes the color panel first, then the window.
+                    if with(|w| w.close_picker()) == Some(true) {
+                        refresh();
+                    } else {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                VK_TAB => {
+                    let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    with(|w| w.tab(back));
+                }
+                VK_LEFT => dir(Dir::Left),
+                VK_RIGHT => dir(Dir::Right),
+                VK_UP => dir(Dir::Up),
+                VK_DOWN => dir(Dir::Down),
+                // Once per press, not again while the key is held down.
+                key @ (VK_RETURN | VK_SPACE) if lparam.0 & (1 << 30) == 0 => {
+                    if let Some(hit) = with(|w| w.press(key == VK_RETURN)).flatten() {
+                        act(hwnd, hit);
+                    }
+                }
+                _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-            LRESULT(0)
-        }
-        WM_KEYDOWN if VIRTUAL_KEY(wparam.0 as u16) == VK_RETURN && with(|w| w.picker.is_some()) == Some(true) => {
-            act(hwnd, Hit::PickerDone);
             LRESULT(0)
         }
         WM_CHAR => {
@@ -555,10 +629,11 @@ fn act(hwnd: HWND, hit: Hit) {
             with(|w| {
                 w.picker = Some(picker);
                 w.hover = None;
+                w.focus = Some(Hit::PickerSpectrum);
             });
         }
         Hit::PickerCancel => {
-            with(|w| w.picker = None);
+            with(|w| w.close_picker());
         }
         Hit::PickerDone => {
             let Some((target, c)) = with(|w| w.picker.as_ref().map(|p| (p.target, p.rgb()))).flatten() else { return };
@@ -576,7 +651,7 @@ fn act(hwnd: HWND, hit: Hit) {
                     s.warning = Some(c);
                 }
             });
-            with(|w| w.picker = None);
+            with(|w| w.close_picker());
         }
         Hit::SecondLine => {
             let Some(current) = with_app(|app| app.settings.second_line) else { return };
@@ -651,7 +726,7 @@ fn change(f: impl FnOnce(&mut Settings)) {
 fn drop_down(hwnd: HWND, hit: Hit, items: Vec<Item>) -> Option<u32> {
     let (rect, scale) = with(|w| w.screen_rect(hit).map(|r| (r, w.scale))).flatten()?;
     let theme = with_app(|app| app.ui_theme())?;
-    crate::ui::popup::track_list(hwnd, items, scale, theme.dark, theme.accent, rect)
+    crate::ui::popup::track_list(hwnd, items, scale, theme, rect)
 }
 
 /// The color a new `target` color must not look like (besides grey): the other signal.
@@ -682,6 +757,74 @@ fn shorten(c: &mut Canvas, text: &str, size: f32, max: f32) -> String {
 }
 
 impl Window {
+    /// Tab and Shift+Tab: the next or previous control, in the color panel while that's open.
+    fn tab(&mut self, back: bool) {
+        let spots: Vec<Target> = self.targets.iter().copied().filter(|t| t.0 != Hit::PickerBackdrop).collect();
+        if let Some(hit) = focus::next(&spots, self.focus, back, Hit::set, |h| self.chosen.contains(&h)) {
+            self.focus_on(hit);
+        }
+    }
+
+    /// The arrow keys: to another choice in the same set, or a slider's knob.
+    fn arrow(&mut self, dir: Dir) {
+        let Some(hit) = self.focus else { return };
+        let (dx, dy) = match dir {
+            Dir::Left => (-1.0, 0.0),
+            Dir::Right => (1.0, 0.0),
+            Dir::Up => (0.0, -1.0),
+            Dir::Down => (0.0, 1.0),
+        };
+        match (hit, &mut self.picker) {
+            (Hit::PickerSpectrum, Some(p)) => p.set_spectrum(p.h / 360.0 + dx * 0.02, 1.0 - p.s + dy * 0.02),
+            (Hit::PickerSlider, Some(p)) => p.set_value(p.v + (dx - dy) * 0.02),
+            (Hit::Opacity, None) => change(|s| s.blur_opacity = (s.blur_opacity as f32 + (dx - dy) * 5.0).clamp(0.0, 100.0) as u8),
+            _ => match focus::within(&self.targets, hit, dir, Hit::set) {
+                Some(to) => return self.focus_on(to),
+                None => return,
+            },
+        }
+        self.focus_visible = true;
+        self.draw();
+    }
+
+    /// Enter or Space: what they press, with the page where it was going to.
+    fn press(&mut self, enter: bool) -> Option<Hit> {
+        let hit = pressed_by_key(self.focus, self.picker.is_some(), enter)?;
+        self.focus_visible = true;
+        self.scroll = self.target;
+        self.draw();
+        Some(hit)
+    }
+
+    fn focus_on(&mut self, hit: Hit) {
+        self.focus = Some(hit);
+        self.focus_visible = true;
+        if let Some(p) = &mut self.picker {
+            // The hex box takes typing as soon as it has the focus.
+            if hit == Hit::PickerHex {
+                p.typing = true;
+            } else if p.typing {
+                p.end_typing();
+            }
+        } else if let Some(&(_, _, top, _, bottom)) = self.targets.iter().find(|t| t.0 == hit) {
+            let max = (self.height - self.view).max(0) as f32;
+            self.target = focus::scroll_to(self.target, self.view as f32, top, bottom, px(56.0, self.scale) as f32).clamp(0.0, max);
+            if self.target != self.scroll {
+                unsafe {
+                    SetTimer(self.hwnd, SCROLL_TIMER, 10, None);
+                }
+            }
+        }
+        self.draw();
+    }
+
+    /// Closes the color panel, with the focus back on the button that opened it. False if it wasn't open.
+    fn close_picker(&mut self) -> bool {
+        let Some(p) = self.picker.take() else { return false };
+        self.focus = Some(if p.target == For::Bars { Hit::MoreColors } else { Hit::MoreWarningColors });
+        true
+    }
+
     /// Follows the mouse in the color panel's spectrum or slider.
     fn drag(&mut self, x: f32, y: f32) {
         let y = y + self.scroll;
@@ -741,19 +884,17 @@ impl Window {
         }
         let Some(v) = view() else { return };
         let t = crate::lang::t();
-        let p = palette(v.theme.dark);
+        let p = palette(v.theme);
         let s = self.scale;
         let u = |x: f32| px(x, s) as f32;
         let w = self.width as f32;
         let accent = v.theme.accent;
         let (hover, pressed) = (self.hover, self.pressed);
         let state = |hit: Hit| if pressed == Some(hit) { 2 } else if hover == Some(hit) && pressed.is_none() { 1 } else { 0 };
-        // Card colors from Windows 11 Settings.
-        let (card, card_edge) = if v.theme.dark {
-            (color(WHITE, 0.0512), color(Rgb(0, 0, 0), 0.1))
-        } else {
-            (color(WHITE, 0.7), color(Rgb(0, 0, 0), 0.0578))
-        };
+        let (card, card_edge) = (p.card, p.card_edge);
+        let contrast = v.theme.contrast;
+        // Small signs on a button: quieter than its words, unless a contrast theme says otherwise.
+        let sign = |st: usize| if contrast.is_some() { p.button_text[st] } else { p.secondary };
         let card_x = u(PAD);
         let card_w = w - 2.0 * u(PAD);
         let inner_x = card_x + u(CARD_PAD);
@@ -927,6 +1068,7 @@ impl Window {
         if self.canvas.begin(w as i32, height.max(self.view), D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }).is_err() {
             return;
         }
+        self.canvas.fill_round_rect(0.0, 0.0, w, height.max(self.view) as f32, 0.0, p.page);
         let mut targets: Vec<Target> = Vec::new();
         let mut opacity_track = (0.0, 0.0);
         let c = &mut self.canvas;
@@ -958,10 +1100,10 @@ impl Window {
             c.fill_round_rect(x, y, bw, bh, u(4.0), p.button[st]);
             c.stroke_round_rect(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);
             if let Some(glyph) = icon {
-                c.text(glyph, ICON_FONT, 400, u(14.0), x + u(12.0), y, u(16.0), bh, Align::Center, p.text);
-                c.text(text, TEXT_FONT, 400, FONT * s, x + u(34.0), y, bw - u(40.0), bh, Align::Left, p.text);
+                c.text(glyph, ICON_FONT, 400, u(14.0), x + u(12.0), y, u(16.0), bh, Align::Center, p.button_text[st]);
+                c.text(text, TEXT_FONT, 400, FONT * s, x + u(34.0), y, bw - u(40.0), bh, Align::Left, p.button_text[st]);
             } else {
-                c.text(text, TEXT_FONT, 400, FONT * s, x, y, bw, bh, Align::Center, p.text);
+                c.text(text, TEXT_FONT, 400, FONT * s, x, y, bw, bh, Align::Center, p.button_text[st]);
             }
             targets.push((hit, x, y, x + bw, y + bh));
         };
@@ -980,8 +1122,8 @@ impl Window {
             let st = state(hit);
             c.fill_round_rect(x, y, bw, bh, u(4.0), p.button[st]);
             c.stroke_round_rect(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);
-            c.text(text, TEXT_FONT, 400, FONT * s, x + u(12.0), y, bw - u(44.0), bh, Align::Left, p.text);
-            c.text("\u{E70D}", ICON_FONT, 400, u(12.0), x + bw - u(32.0), y, u(20.0), bh, Align::Center, p.secondary);
+            c.text(text, TEXT_FONT, 400, FONT * s, x + u(12.0), y, bw - u(44.0), bh, Align::Left, p.button_text[st]);
+            c.text("\u{E70D}", ICON_FONT, 400, u(12.0), x + bw - u(32.0), y, u(20.0), bh, Align::Center, sign(st));
             targets.push((hit, x, y, x + bw, y + bh));
         };
 
@@ -1007,7 +1149,7 @@ impl Window {
         c.text(t.style, TEXT_FONT, 400, FONT * s, text_x, tops[1] + u(CARD_PAD), text_w, label_h, Align::Left, p.text);
         let tiles_y = tops[1] + u(CARD_PAD) + label_h + u(12.0);
         // The previews follow the window's theme, so they never stand out as black boxes on a light page.
-        let taskbar_bg = if v.theme.dark { color(Rgb(28, 28, 28), 1.0) } else { color(Rgb(243, 243, 243), 1.0) };
+        let taskbar_bg = if let Some(c) = contrast { color(c.window, 1.0) } else if v.theme.dark { color(Rgb(28, 28, 28), 1.0) } else { color(Rgb(243, 243, 243), 1.0) };
         for (i, style) in Style::ALL.into_iter().enumerate() {
             let x = inner_x + (i % tiles_per_line) as f32 * (u(TILE_W) + u(TILE_GAP));
             let ty = tiles_y + (i / tiles_per_line) as f32 * (tile_h + u(TILE_GAP));
@@ -1088,7 +1230,7 @@ impl Window {
             } else {
                 c.fill_round_rect(x, y, tw, th, th / 2.0, p.button[st]);
                 c.stroke_round_rect(x + 0.5, y + 0.5, tw - 1.0, th - 1.0, th / 2.0 - 0.5, p.check_edge, 1.0);
-                c.fill_circle(x + th / 2.0, y + th / 2.0, u([6.0, 7.0, 7.0][st]) - u(1.0), p.secondary, p.secondary, 0.0);
+                c.fill_circle(x + th / 2.0, y + th / 2.0, u([6.0, 7.0, 7.0][st]) - u(1.0), sign(st), sign(st), 0.0);
             }
             let text_x = x - u(12.0) - toggle_text_w;
             c.text(if on { t.on } else { t.off }, TEXT_FONT, 400, FONT * s, text_x, y - u(2.0), toggle_text_w, th + u(4.0), Align::Right, p.text);
@@ -1116,6 +1258,8 @@ impl Window {
             let st = state(Hit::Opacity);
             c.fill_circle(kx, cy, u([6.0, 7.0, 5.0][st]), color(accent, 1.0), color(accent, 0.0), 0.0);
             targets.push((Hit::Opacity, track_x, cy - u(14.0), track_x + slider_w, cy + u(14.0)));
+            let last = targets.len() - 1;
+            targets.swap(last - 1, last); // left to right, as the Tab key goes
             opacity_track = (track_x + knob, travel);
         }
 
@@ -1139,41 +1283,45 @@ impl Window {
         // 11. The WireView app the widget opens on a double-click.
         card_box(c, 11);
         label(c, 11, rows[7].1, t.wireview_app, Some(&app_text));
-        push_button(c, &mut targets, Hit::Browse, t.browse, None, anchor(11).0 - browse_w, button_y(11), browse_w);
         let download_x = anchor(11).0 - browse_w - u(8.0) - download_w;
         push_button(c, &mut targets, Hit::Download, t.download, Some("\u{E896}"), download_x, button_y(11), download_w);
+        push_button(c, &mut targets, Hit::Browse, t.browse, None, anchor(11).0 - browse_w, button_y(11), browse_w);
 
         // 12. Whether a double-click opens that app.
         card_box(c, 12);
         label(c, 12, rows[8].1, t.double_click, Some(t.double_click_hint));
         toggle(c, &mut targets, 12, v.settings.opens_app(self.app_path.is_some()), Hit::DoubleClick);
 
-        // 12. The alarm as a Windows notification, with a test.
+        // 13. The alarm as a Windows notification, with a test.
         card_box(c, 13);
         label(c, 13, rows[9].1, t.alarm_notification, Some(t.alarm_hint));
         let toggle_left = toggle(c, &mut targets, 13, v.settings.notify, Hit::Notify);
         push_button(c, &mut targets, Hit::TestAlarm, t.send_test, None, toggle_left - u(16.0) - test_w, button_y(13), test_w);
+        let last = targets.len() - 1;
+        targets.swap(last - 1, last);
 
-        // 13. Start with Windows.
+        // 14. Start with Windows.
         card_box(c, 14);
         label(c, 14, rows[10].1, t.start_with_windows, Some(t.start_hint));
         toggle(c, &mut targets, 14, v.autostart, Hit::Autostart);
 
-        // 14. The icon under "Show hidden icons".
+        // 15. The icon under "Show hidden icons".
         card_box(c, 15);
         label(c, 15, rows[11].1, t.tray_icon, Some(t.tray_icon_hint));
         toggle(c, &mut targets, 15, v.settings.tray_icon, Hit::TrayIcon);
 
-        // 15. Automatic updates.
+        // 16. Automatic updates.
         card_box(c, 16);
         label(c, 16, rows[12].1, t.update_auto, Some(t.update_auto_hint));
         toggle(c, &mut targets, 16, v.settings.auto_update, Hit::AutoUpdate);
 
-        // 16. Version and "Check for updates".
+        // 17. Version and "Check for updates".
         card_box(c, 17);
         label(c, 17, rows[13].1, &version, (!status.is_empty()).then_some(status.as_str()));
         push_button(c, &mut targets, Hit::CheckNow, t.menu_check_updates, Some("\u{E895}"), anchor(17).0 - check_w, button_y(17), check_w);
         self.opacity = opacity_track;
+        let on = |list: &[(Rgb, bool)], hit: fn(usize) -> Hit| list.iter().position(|o| o.1).map(hit);
+        self.chosen = Style::ALL.iter().position(|o| *o == v.settings.style).map(Hit::Style).into_iter().chain(on(&colors, Hit::Swatch)).chain(on(&warnings, Hit::WarningSwatch)).collect();
 
         // The "More colors" panel: a Windows 11 dialog over the dimmed page.
         if let Some(pk) = &self.picker {
@@ -1187,7 +1335,9 @@ impl Window {
             let dh = fixed + spec_h;
             let dx = ((w - dw) / 2.0).round();
             let dy = (scroll + ((view - dh) / 2.0).max(margin)).round();
-            let (content, base, edge) = if v.theme.dark {
+            let (content, base, edge) = if contrast.is_some() {
+                (p.page, p.page, p.text)
+            } else if v.theme.dark {
                 (color(Rgb(0x2B, 0x2B, 0x2B), 1.0), color(Rgb(0x20, 0x20, 0x20), 1.0), color(Rgb(0x75, 0x75, 0x75), 0.4))
             } else {
                 (color(WHITE, 1.0), color(Rgb(0xF3, 0xF3, 0xF3), 1.0), color(Rgb(0x75, 0x75, 0x75), 0.4))
@@ -1225,7 +1375,7 @@ impl Window {
             c.fill_gradient(sx, ly + u(4.0), sw, u(12.0), u(6.0), &[color(Rgb(0, 0, 0), 1.0), color(pk.hue_color(), 1.0)], true);
             c.stroke_round_rect(sx + 0.5, ly + u(4.0) + 0.5, sw - 1.0, u(12.0) - 1.0, u(6.0), p.button_edge, 1.0);
             let kx = sx + knob + pk.v * (sw - 2.0 * knob);
-            let thumb = if v.theme.dark { Rgb(0x45, 0x45, 0x45) } else { WHITE };
+            let thumb = if let Some(c) = contrast { c.button } else if v.theme.dark { Rgb(0x45, 0x45, 0x45) } else { WHITE };
             c.fill_circle(kx, ly + slider_h / 2.0, knob, color(thumb, 1.0), p.button_edge, 1.0);
             c.fill_circle(kx, ly + slider_h / 2.0, u(if self.dragging == Some(Hit::PickerSlider) { 5.0 } else { 6.0 }), color(accent, 1.0), color(accent, 0.0), 0.0);
             targets.push((Hit::PickerSlider, sx, ly - u(4.0), sx + sw, ly + slider_h + u(4.0)));
@@ -1236,7 +1386,7 @@ impl Window {
             let clash = clashes(rgb, other_signal(&v, pk.target));
             if clash {
                 let note = if pk.target == For::Bars { t.too_close_to_warning } else { t.too_close_to_normal };
-                let caution = if v.theme.dark { Rgb(0xFC, 0xE1, 0x00) } else { Rgb(0x9D, 0x5D, 0x00) };
+                let caution = if let Some(c) = contrast { c.text } else if v.theme.dark { Rgb(0xFC, 0xE1, 0x00) } else { Rgb(0x9D, 0x5D, 0x00) };
                 let ny = ly + slider_h + u(8.0);
                 c.text("\u{E7BA}", ICON_FONT, 400, u(14.0), sx, ny, u(16.0), u(18.0), Align::Center, color(caution, 1.0));
                 c.text(note, TEXT_FONT, 400, SMALL * s, sx + u(22.0), ny, dw - 2.0 * pad - u(22.0), u(18.0), Align::Left, p.secondary);
@@ -1247,7 +1397,7 @@ impl Window {
             c.fill_round_rect(rx, sy, right_w, u(64.0), u(4.0), color(rgb, 1.0));
             c.stroke_round_rect(rx + 0.5, sy + 0.5, right_w - 1.0, u(63.0), u(4.0), p.button_edge, 1.0);
             let (hy, hh) = (sy + u(76.0), u(32.0));
-            let field = if pk.typing { if v.theme.dark { color(Rgb(0x1F, 0x1F, 0x1F), 1.0) } else { color(WHITE, 1.0) } } else { p.button[state(Hit::PickerHex)] };
+            let field = if contrast.is_some() { p.page } else if pk.typing { if v.theme.dark { color(Rgb(0x1F, 0x1F, 0x1F), 1.0) } else { color(WHITE, 1.0) } } else { p.button[state(Hit::PickerHex)] };
             c.fill_round_rect(rx, hy, right_w, hh, u(4.0), field);
             c.stroke_round_rect(rx + 0.5, hy + 0.5, right_w - 1.0, hh - 1.0, u(4.0), p.button_edge, 1.0);
             if pk.typing {
@@ -1266,9 +1416,9 @@ impl Window {
             let by = fy + ((footer_h - bh) / 2.0).round();
             let done_x = dx + pad;
             if clash {
-                let (fill, ink) = if v.theme.dark { (color(WHITE, 0.1581), color(WHITE, 0.5302)) } else { (color(Rgb(0, 0, 0), 0.2169), color(WHITE, 1.0)) };
+                let fill = if contrast.is_some() { p.page } else if v.theme.dark { color(WHITE, 0.1581) } else { color(Rgb(0, 0, 0), 0.2169) };
                 c.fill_round_rect(done_x, by, bw, bh, u(4.0), fill);
-                c.text(t.done, TEXT_FONT, 400, FONT * s, done_x, by, bw, bh, Align::Center, ink);
+                c.text(t.done, TEXT_FONT, 400, FONT * s, done_x, by, bw, bh, Align::Center, p.disabled);
             } else {
                 c.fill_round_rect(done_x, by, bw, bh, u(4.0), color(accent, [1.0, 0.9, 0.8][state(Hit::PickerDone)]));
                 c.text(t.done, TEXT_FONT, 400, FONT * s, done_x, by, bw, bh, Align::Center, p.on_accent);
@@ -1277,9 +1427,26 @@ impl Window {
             let cancel_x = dx + dw - pad - bw;
             c.fill_round_rect(cancel_x, by, bw, bh, u(4.0), p.button[state(Hit::PickerCancel)]);
             c.stroke_round_rect(cancel_x + 0.5, by + 0.5, bw - 1.0, bh - 1.0, u(4.0), p.button_edge, 1.0);
-            c.text(t.cancel, TEXT_FONT, 400, FONT * s, cancel_x, by, bw, bh, Align::Center, p.text);
+            c.text(t.cancel, TEXT_FONT, 400, FONT * s, cancel_x, by, bw, bh, Align::Center, p.button_text[state(Hit::PickerCancel)]);
             targets.push((Hit::PickerCancel, cancel_x, by, cancel_x + bw, by + bh));
             targets.push((Hit::PickerBackdrop, 0.0, scroll, w, scroll + view));
+        }
+
+        // The keyboard's ring, as Windows 11 draws it: a 2 px line around the control, a thin one inside.
+        if let Some(&(hit, l, t, r, b)) = targets.iter().find(|t| self.focus_visible && Some(t.0) == self.focus) {
+            let (l, t, r, b) = if hit.is_toggle() { (l, t + u(5.0), r - u(CARD_PAD) + u(4.0), b - u(5.0)) } else { (l, t, r, b) };
+            let (outer, inner) = if contrast.is_some() {
+                (p.text, p.page)
+            } else if v.theme.dark {
+                (color(WHITE, 1.0), color(Rgb(0, 0, 0), 0.7))
+            } else {
+                (color(Rgb(0, 0, 0), 0.894), color(WHITE, 1.0))
+            };
+            // Around a color it stays outside the ring of the chosen one.
+            let gap = if matches!(hit, Hit::Swatch(_) | Hit::WarningSwatch(_)) { u(5.0) } else { u(3.0) };
+            let line = |out: f32, thick: f32, ink| c.stroke_round_rect(l - out, t - out, r - l + 2.0 * out, b - t + 2.0 * out, u(4.0) + out, ink, thick);
+            line(gap - 1.5 * s, s, inner);
+            line(gap, 2.0 * s, outer);
         }
 
         self.targets = targets;
@@ -1316,8 +1483,21 @@ mod tests {
     }
 
     #[test]
+    fn enter_and_space_press_the_control_with_the_focus() {
+        assert_eq!(pressed_by_key(Some(Hit::Blur), false, false), Some(Hit::Blur));
+        assert_eq!(pressed_by_key(Some(Hit::Language), false, true), Some(Hit::Language));
+        assert_eq!(pressed_by_key(None, false, true), None);
+        assert_eq!(pressed_by_key(Some(Hit::Opacity), false, true), None);
+        // In the color panel Enter is Done from anywhere but Cancel; Space only presses the buttons.
+        assert_eq!(pressed_by_key(Some(Hit::PickerHex), true, true), Some(Hit::PickerDone));
+        assert_eq!(pressed_by_key(Some(Hit::PickerHex), true, false), None);
+        assert_eq!(pressed_by_key(Some(Hit::PickerCancel), true, true), Some(Hit::PickerCancel));
+        assert_eq!(pressed_by_key(Some(Hit::PickerDone), true, false), Some(Hit::PickerDone));
+    }
+
+    #[test]
     fn the_info_box_shows_the_chosen_colors() {
-        let theme = Theme { dark: true, accent: Rgb(0, 120, 212) };
+        let theme = Theme { dark: true, accent: Rgb(0, 120, 212), contrast: None };
         let pink = Rgb(0xE3, 0x00, 0x8C);
         let s = Settings { color: BarColor::Custom(Rgb(0x00, 0xB7, 0xC3)), warning: Some(pink), ..Settings::default() };
         assert_eq!(info_colors(&s, theme), [Rgb(0x00, 0xB7, 0xC3), pink, GREY]);

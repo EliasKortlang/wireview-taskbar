@@ -58,7 +58,7 @@ pub fn show(hwnd: HWND) {
     unsafe {
         let _ = SetForegroundWindow(hwnd); // so the menu gets the keyboard and closes when clicking elsewhere
     }
-    let picked = popup::track(hwnd, items(), scale, theme.dark);
+    let picked = popup::track(hwnd, items(), scale, theme);
 
     // If the menu closed without another window being clicked, give "active" back to the window that
     // had it. Otherwise Windows hands it to the taskbar, which then jumps in front of the widget.

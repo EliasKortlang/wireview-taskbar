@@ -2,6 +2,7 @@
 
 pub mod alarm;
 pub mod color_picker;
+pub mod focus;
 pub mod menu;
 pub mod popup;
 pub mod render;

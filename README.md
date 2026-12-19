@@ -32,7 +32,7 @@
   and an alarm notification shows even while you game.
 - **In the system tray** too, under "Show hidden icons": click it for the settings. Can be turned off.
 - **Your colors**: pick any color for the widget and for the warning, or your Windows accent color.
-- **Feels like Windows 11**: Fluent icons, Mica, light and dark theme, 14 languages.
+- **Feels like Windows 11**: Fluent icons, Mica, light, dark and contrast themes, full keyboard control of the settings, 14 languages.
 - **Light**: one small Rust program, no runtime, a few MB of memory.
 - **Installs per user** without administrator rights and updates itself.
 
