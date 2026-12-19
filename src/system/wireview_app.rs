@@ -22,7 +22,7 @@ pub const KEY: &str = r"Software\WireViewTaskbar";
 const VALUE: &str = "WireViewApp";
 
 /// Thermal Grizzly's page where their WireView app can be downloaded.
-pub const DOWNLOAD_PAGE: &str = "https://www.thermal-grizzly.com/en/blog/new-software-and-first-firmware-update-for-wireview-pro-ii";
+pub const DOWNLOAD_PAGE: &str = "https://www.thermal-grizzly.com/en/wireview-pro-ii-gpu/s-tg-wv-p2";
 
 /// Opens the download page in the browser.
 pub fn open_download_page() {
