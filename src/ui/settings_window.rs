@@ -46,7 +46,6 @@ const SWATCH_GAP: f32 = 6.0;
 const FONT: f32 = 14.0;
 const SMALL: f32 = 12.0;
 const INFO_FONT: f32 = 13.0;
-const INFO_BUTTON: f32 = 28.0; // the "i" behind a label
 const INFO_LABEL: f32 = 92.0; // the narrowest the color names' column in the info box gets
 const BUTTON_H: f32 = 32.0;
 const COMBO_W: f32 = 200.0;
@@ -86,8 +85,6 @@ enum Hit {
     DotGraph,
     AutoUpdate,
     CheckNow,
-    /// The "i" on a card, which shows or hides its explanation.
-    Info(usize),
     /// The "More colors" panel: its spectrum, brightness slider, hex box and buttons, and the dimmed
     /// page around it, which takes clicks without doing anything.
     PickerSpectrum,
@@ -159,8 +156,6 @@ struct Window {
     focus_visible: bool,
     /// The choices that are on now, in each set.
     chosen: Vec<Hit>,
-    /// The cards whose explanation is shown.
-    open: [bool; CARDS],
 }
 
 thread_local! {
@@ -298,7 +293,6 @@ pub fn open() {
                 focus: None,
                 focus_visible: false,
                 chosen: Vec::new(),
-                open: [false; CARDS],
             })
         });
         apply_theme(hwnd);
@@ -607,9 +601,6 @@ fn act(hwnd: HWND, hit: Hit) {
             with_app(|app| app.check_for_updates(crate::ui::widget::Asked::FromSettings));
         }
         Hit::Download => crate::system::wireview_app::open_download_page(),
-        Hit::Info(i) => {
-            with(|w| w.open[i] = !w.open[i]);
-        }
         Hit::Browse => {
             if crate::system::wireview_app::choose(hwnd) {
                 with(|w| w.app_path = app_path());
@@ -951,13 +942,15 @@ impl Window {
             _ => None,
         }
         .unwrap_or_else(|| color_name(v.settings.color));
-        let warning_hint = match self.hover {
-            Some(Hit::WarningSwatch(i)) => warning_list.get(i).map(|o| warning_name(*o)),
-            _ => None,
-        }
-        .unwrap_or_else(|| warning_name(v.settings.warning));
-        let open = self.open;
-        let warning_hint = if open[4] { format!("{} · {}", t.warning_hint, warning_hint) } else { warning_hint };
+        let warning_hint = format!(
+            "{} · {}",
+            t.warning_hint,
+            match self.hover {
+                Some(Hit::WarningSwatch(i)) => warning_list.get(i).map(|o| warning_name(*o)),
+                _ => None,
+            }
+            .unwrap_or_else(|| warning_name(v.settings.warning))
+        );
 
         // Buttons sized to their text.
         let button = |measure: &mut dyn FnMut(&str, i32, f32) -> f32, text: &str| (measure(text, 400, FONT * s) + u(24.0) * 2.0).max(u(96.0)).round();
@@ -981,48 +974,50 @@ impl Window {
         let slider_w = u(SLIDER_W);
         let blur_w = toggle_w + if v.settings.blur { u(16.0) + percent_w + u(12.0) + slider_w } else { 0.0 };
 
-        // The cards with a label and controls: (card, icon, label, what stands under the label, the
-        // explanation behind the "i", the controls' width). The controls go under the label when they
-        // don't fit beside it.
-        type Row<'a> = (usize, &'a str, &'a str, Option<&'a str>, Option<&'a str>, f32);
-        let rows: [Row; 14] = [
-            (2, "\u{E8FD}", t.second_line, None, Some(t.second_line_hint), second_w),
-            (5, "\u{E8DD}", t.text_weight, None, None, weight_w),
-            (6, "\u{E706}", t.theme, None, Some(t.theme_hint), theme_w),
-            (7, "\u{E81E}", t.hover_blur, None, Some(t.hover_blur_hint), blur_w),
-            (8, "\u{E9D2}", t.dot_graph, None, Some(t.dot_graph_hint), toggle_w),
-            (9, "\u{E774}", t.language, None, None, language_w),
-            (10, "\u{E7F4}", t.display, None, Some(display_hint), display_w),
-            (11, "\u{E8E5}", t.wireview_app, Some(app_text.as_str()), None, download_w + u(8.0) + browse_w),
-            (12, "\u{E8B0}", t.double_click, None, Some(t.double_click_hint), toggle_w),
-            (13, "\u{EA8F}", t.alarm_notification, None, Some(t.alarm_hint), test_w + u(16.0) + toggle_w),
-            (14, "\u{E7E8}", t.start_with_windows, None, Some(t.start_hint), toggle_w),
-            (15, "\u{E7C4}", t.tray_icon, None, Some(t.tray_icon_hint), toggle_w),
-            (16, "\u{E777}", t.update_auto, None, Some(t.update_auto_hint), toggle_w),
-            (17, "\u{E946}", version.as_str(), (!status.is_empty()).then_some(status.as_str()), None, check_w),
+        // The cards with a label and controls: (card, icon, label, hint, the controls' width). A long
+        // hint wraps; the controls go under the label when there's too little room beside it.
+        let rows: [(usize, &str, &str, Option<&str>, f32); 14] = [
+            (2, "\u{E8FD}", t.second_line, Some(t.second_line_hint), second_w),
+            (5, "\u{E8DD}", t.text_weight, None, weight_w),
+            (6, "\u{E706}", t.theme, Some(t.theme_hint), theme_w),
+            (7, "\u{E81E}", t.hover_blur, Some(t.hover_blur_hint), blur_w),
+            (8, "\u{E9D2}", t.dot_graph, Some(t.dot_graph_hint), toggle_w),
+            (9, "\u{E774}", t.language, None, language_w),
+            (10, "\u{E7F4}", t.display, Some(display_hint), display_w),
+            (11, "\u{E8E5}", t.wireview_app, Some(app_text.as_str()), download_w + u(8.0) + browse_w),
+            (12, "\u{E8B0}", t.double_click, Some(t.double_click_hint), toggle_w),
+            (13, "\u{EA8F}", t.alarm_notification, Some(t.alarm_hint), test_w + u(16.0) + toggle_w),
+            (14, "\u{E7E8}", t.start_with_windows, Some(t.start_hint), toggle_w),
+            (15, "\u{E7C4}", t.tray_icon, Some(t.tray_icon_hint), toggle_w),
+            (16, "\u{E777}", t.update_auto, Some(t.update_auto_hint), toggle_w),
+            (17, "\u{E946}", version.as_str(), (!status.is_empty()).then_some(status.as_str()), check_w),
         ];
         let mut under = [false; CARDS];
         let mut controls_w = [0.0f32; CARDS];
-        for &(i, _, label, hint, info, cw) in &rows {
-            let info_w = if info.is_some() { u(INFO_BUTTON) + u(4.0) } else { 0.0 };
-            let label_w = (measure(label, 400, FONT * s) + info_w).max(hint.map_or(0.0, |h| measure(h, 400, SMALL * s)));
+        for &(i, _, label, hint, cw) in &rows {
+            let path = hint.filter(|_| i == 11); // the app's path stays on one line
+            let label_w = measure(label, 400, FONT * s).max(path.map_or(0.0, |h| measure(h, 400, SMALL * s)));
             under[i] = label_w + u(32.0) + cw > text_w;
             controls_w[i] = cw;
+        }
+        let line = u(16.0);
+        let mut hints = [const { None }; CARDS];
+        let mut extra = [0.0f32; CARDS]; // how much a hint of more than one line adds to its card
+        for &(i, _, _, hint, cw) in &rows {
+            let Some(hint) = hint else { continue };
+            let mut wrap = |width: f32| c.paragraph(hint, TEXT_FONT, 400, SMALL * s, width).map(|l| (Canvas::layout_height(&l), l));
+            let beside = if under[i] { None } else { wrap(text_w - cw - u(32.0)).filter(|(h, _)| *h < 2.5 * line) };
+            under[i] = beside.is_none();
+            if let Some((h, layout)) = beside.or_else(|| wrap(text_w)) {
+                extra[i] = (h - 1.2 * line).max(0.0).round();
+                hints[i] = Some(layout);
+            }
         }
 
         // Card heights, top to bottom.
         let label_h = u(20.0);
         let row = u(ROW);
-        let base_h = |i: usize| if under[i] { u(ROW) - u(10.0) + u(BUTTON_H) + u(14.0) } else { row };
-        // The explanations that are open, under their cards' controls.
-        let mut notes = [const { None }; CARDS];
-        for &(i, _, _, _, info, _) in &rows {
-            if let Some(layout) = info.filter(|_| open[i]).and_then(|text| c.paragraph(text, TEXT_FONT, 400, INFO_FONT * s, text_w)) {
-                let h = Canvas::layout_height(&layout);
-                notes[i] = Some((layout, base_h(i) - if under[i] { u(2.0) } else { u(14.0) }, h));
-            }
-        }
-        let row_h = |i: usize| notes[i].as_ref().map_or(base_h(i), |(_, y, h)| (y + h + u(CARD_PAD)).round());
+        let row_h = |i: usize| extra[i] + if under[i] { u(ROW) - u(10.0) + u(BUTTON_H) + u(14.0) } else { row };
         // Style previews, as many in a line as fit.
         let tile_h = u(TILE_H) + u(6.0) + u(32.0);
         let tiles_per_line = (((inner_w + u(TILE_GAP)) / (u(TILE_W) + u(TILE_GAP))).floor() as usize).max(1);
@@ -1037,8 +1032,7 @@ impl Window {
                 (rgb, name, h, layout)
             })
             .collect();
-        let info_head = u(CARD_PAD) + u(20.0) + u(CARD_PAD);
-        let info_h = if open[0] { info_head - u(6.0) + info_rows.iter().map(|r| r.2 + u(8.0)).sum::<f32>() - u(8.0) + u(CARD_PAD) } else { info_head };
+        let info_h = u(CARD_PAD) + u(20.0) + u(10.0) + info_rows.iter().map(|r| r.2 + u(8.0)).sum::<f32>() - u(8.0) + u(CARD_PAD);
         // Color grids start under the label, as far in as the label.
         let per_row = (((text_w + u(SWATCH_GAP)) / (u(SWATCH) + u(SWATCH_GAP))).floor() as usize).max(1);
         let grid_h = |n: usize| n.div_ceil(per_row) as f32 * (u(SWATCH) + u(SWATCH_GAP)) - u(SWATCH_GAP);
@@ -1103,26 +1097,14 @@ impl Window {
             c.fill_round_rect(card_x, tops[i], card_w, heights[i], u(CARD_RADIUS), card);
             c.stroke_round_rect(card_x + 0.5, tops[i] + 0.5, card_w - 1.0, heights[i] - 1.0, u(CARD_RADIUS), card_edge, 1.0);
         };
-        // A card's icon, label and what stands under it, in the card's first ROW of height; `info`: with
-        // the "i" behind the label, and the explanation itself once that is clicked.
-        let label = |c: &mut Canvas, targets: &mut Vec<Target>, i: usize, icon: &str, text: &str, secondary: Option<&str>, info: bool| {
-            if info {
-                let (hit, size) = (Hit::Info(i), u(INFO_BUTTON));
-                let st = state(hit);
-                let x = (text_x + c.measure(text, TEXT_FONT, 400, FONT * s).0 + u(4.0)).round();
-                let y = (if secondary.is_some() { tops[i] + u(24.0) } else { tops[i] + row / 2.0 } - size / 2.0).round();
-                if st > 0 {
-                    c.fill_round_rect(x, y, size, size, u(4.0), p.button[st]);
-                }
-                let ink = if st > 0 { p.button_text[st] } else if open[i] { p.text } else { p.secondary };
-                c.text("\u{E946}", ICON_FONT, 400, u(14.0), x, y, size, size, Align::Center, ink);
-                targets.push((hit, x, y, x + size, y + size));
-            }
-            if let Some((note, y, _)) = &notes[i] {
-                c.draw_layout(note, text_x, tops[i] + y, p.secondary);
-            }
-            c.text(icon, ICON_FONT, 400, u(ICON), inner_x, tops[i], u(ICON), row, Align::Center, p.text);
-            if let Some(sub) = secondary {
+        // A card's icon, label and the hint under it, in the card's first ROW of height.
+        let label = |c: &mut Canvas, i: usize, icon: &str, text: &str, secondary: Option<&str>| {
+            let h = row + extra[i];
+            c.text(icon, ICON_FONT, 400, u(ICON), inner_x, tops[i], u(ICON), h, Align::Center, p.text);
+            if let Some(hint) = &hints[i] {
+                c.text(text, TEXT_FONT, 400, FONT * s, text_x, tops[i] + u(14.0), text_w, u(20.0), Align::Left, p.text);
+                c.draw_layout(hint, text_x, tops[i] + u(35.0), p.secondary);
+            } else if let Some(sub) = secondary {
                 c.text(text, TEXT_FONT, 400, FONT * s, text_x, tops[i] + u(14.0), text_w, u(20.0), Align::Left, p.text);
                 c.text(sub, TEXT_FONT, 400, SMALL * s, text_x, tops[i] + u(34.0), text_w, u(18.0), Align::Left, p.secondary);
             } else {
@@ -1146,9 +1128,9 @@ impl Window {
         // Where a card's controls end on the right, and their middle: beside the label, or under it.
         let anchor = |i: usize| {
             if under[i] {
-                (text_x + controls_w[i], tops[i] + row - u(10.0) + u(BUTTON_H) / 2.0)
+                (text_x + controls_w[i], tops[i] + row + extra[i] - u(10.0) + u(BUTTON_H) / 2.0)
             } else {
-                (inner_r, tops[i] + row / 2.0)
+                (inner_r, tops[i] + (row + extra[i]) / 2.0)
             }
         };
         // A Windows 11 drop-down list (combo box), right-aligned in a card.
@@ -1165,18 +1147,12 @@ impl Window {
 
         // 0. What the colors mean, like a Windows 11 info bar, in the colors chosen below.
         card_box(c, 0);
-        let st = state(Hit::Info(0));
-        if st > 0 && contrast.is_none() {
-            c.fill_round_rect(card_x, tops[0], card_w, info_head, u(CARD_RADIUS), p.button[st]);
-        }
         let (ix, iy) = (inner_x, tops[0] + u(CARD_PAD));
         c.fill_circle(ix + u(8.0), iy + u(10.0), u(8.0), color(accent, 1.0), color(accent, 0.0), 0.0);
         c.text("i", TEXT_FONT, 700, 11.0 * s, ix, iy + u(1.0), u(16.0), u(18.0), Align::Center, p.on_accent);
         c.text(t.colors_title, TEXT_FONT, 600, FONT * s, ix + u(28.0), iy, inner_w - u(28.0), u(20.0), Align::Left, p.text);
-        c.text(if open[0] { "\u{E70E}" } else { "\u{E70D}" }, ICON_FONT, 400, u(12.0), inner_r - u(16.0), iy, u(16.0), u(20.0), Align::Center, p.secondary);
-        targets.push((Hit::Info(0), card_x, tops[0], card_x + card_w, tops[0] + info_head));
         let mut ry = iy + u(20.0) + u(10.0);
-        for (rgb, name, h, layout) in info_rows.iter().filter(|_| open[0]) {
+        for (rgb, name, h, layout) in &info_rows {
             c.fill_circle(ix + u(8.0), ry + u(10.0), u(5.0), color(*rgb, 1.0), color(*rgb, 0.0), 0.0);
             c.text(name, TEXT_FONT, 600, INFO_FONT * s, ix + u(28.0), ry, info_label, u(20.0), Align::Left, p.text);
             if let Some(l) = layout {
@@ -1234,29 +1210,29 @@ impl Window {
 
         // 2. The two-line style's second line: power or a temperature.
         card_box(c, 2);
-        label(c, &mut targets, 2, rows[0].1, t.second_line, None, true);
+        label(c, 2, rows[0].1, t.second_line, Some(t.second_line_hint));
         combo_box(c, &mut targets, Hit::SecondLine, &v.settings.second_line.label(), 2, second_w);
 
         // 3. Color: blue first, then every other color.
         card_box(c, 3);
-        label(c, &mut targets, 3, "\u{E790}", t.color, Some(&color_hint), false);
+        label(c, 3, "\u{E790}", t.color, Some(&color_hint));
         let colors: Vec<(Rgb, bool)> = color_list.iter().map(|&bc| (bc.rgb(v.taskbar), bc == v.settings.color)).collect();
         grid(c, &mut targets, 3, &colors, Hit::Swatch, Hit::MoreColors);
 
         // 4. The alarm's color: red first, then every color that doesn't look like the normal one.
         card_box(c, 4);
-        label(c, &mut targets, 4, "\u{E7BA}", t.warning_color, Some(&warning_hint), true);
+        label(c, 4, "\u{E7BA}", t.warning_color, Some(&warning_hint));
         let warnings: Vec<(Rgb, bool)> = warning_list.iter().map(|&o| (o.unwrap_or(RED), o == v.settings.warning)).collect();
         grid(c, &mut targets, 4, &warnings, Hit::WarningSwatch, Hit::MoreWarningColors);
 
         // 5. Text weight.
         card_box(c, 5);
-        label(c, &mut targets, 5, rows[1].1, t.text_weight, None, false);
+        label(c, 5, rows[1].1, t.text_weight, None);
         combo_box(c, &mut targets, Hit::Weight, v.settings.weight.label(), 5, weight_w);
 
         // 6. Theme for menus and windows.
         card_box(c, 6);
-        label(c, &mut targets, 6, rows[2].1, t.theme, None, true);
+        label(c, 6, rows[2].1, t.theme, Some(t.theme_hint));
         combo_box(c, &mut targets, Hit::Theme, v.settings.theme.label(), 6, theme_w);
 
         // Windows 11 toggle switch with "On"/"Off" before it.
@@ -1283,7 +1259,7 @@ impl Window {
 
         // 7. The hover box on Windows' blur, with how much of its own color lies over it.
         card_box(c, 7);
-        label(c, &mut targets, 7, rows[3].1, t.hover_blur, None, true);
+        label(c, 7, rows[3].1, t.hover_blur, Some(t.hover_blur_hint));
         let toggle_left = toggle(c, &mut targets, 7, v.settings.blur, Hit::Blur);
         if v.settings.blur {
             let cy = anchor(7).1.round();
@@ -1307,36 +1283,36 @@ impl Window {
 
         // 8. The graph in the status dot's hover box.
         card_box(c, 8);
-        label(c, &mut targets, 8, rows[4].1, t.dot_graph, None, true);
+        label(c, 8, rows[4].1, t.dot_graph, Some(t.dot_graph_hint));
         toggle(c, &mut targets, 8, v.settings.dot_graph, Hit::DotGraph);
 
         // 9. Language.
         card_box(c, 9);
-        label(c, &mut targets, 9, rows[5].1, t.language, None, false);
+        label(c, 9, rows[5].1, t.language, None);
         combo_box(c, &mut targets, Hit::Language, language, 9, language_w);
 
         // 10. Which display's taskbar, by the monitors' own names.
         card_box(c, 10);
         let shown = if self.displays.iter().any(|d| d.0 == v.settings.display) { v.settings.display } else { 0 };
         let shown_name = self.displays.iter().find(|d| d.0 == shown).map_or(String::new(), |d| d.1.clone());
-        label(c, &mut targets, 10, rows[6].1, t.display, None, true);
+        label(c, 10, rows[6].1, t.display, Some(display_hint));
         combo_box(c, &mut targets, Hit::Display, &shown_name, 10, display_w);
 
         // 11. The WireView app the widget opens on a double-click.
         card_box(c, 11);
-        label(c, &mut targets, 11, rows[7].1, t.wireview_app, Some(&app_text), false);
+        label(c, 11, rows[7].1, t.wireview_app, Some(&app_text));
         let download_x = anchor(11).0 - browse_w - u(8.0) - download_w;
         push_button(c, &mut targets, Hit::Download, t.download, Some("\u{E896}"), download_x, button_y(11), download_w);
         push_button(c, &mut targets, Hit::Browse, t.browse, None, anchor(11).0 - browse_w, button_y(11), browse_w);
 
         // 12. Whether a double-click opens that app.
         card_box(c, 12);
-        label(c, &mut targets, 12, rows[8].1, t.double_click, None, true);
+        label(c, 12, rows[8].1, t.double_click, Some(t.double_click_hint));
         toggle(c, &mut targets, 12, v.settings.opens_app(self.app_path.is_some()), Hit::DoubleClick);
 
         // 13. The alarm as a Windows notification, with a test.
         card_box(c, 13);
-        label(c, &mut targets, 13, rows[9].1, t.alarm_notification, None, true);
+        label(c, 13, rows[9].1, t.alarm_notification, Some(t.alarm_hint));
         let toggle_left = toggle(c, &mut targets, 13, v.settings.notify, Hit::Notify);
         push_button(c, &mut targets, Hit::TestAlarm, t.send_test, None, toggle_left - u(16.0) - test_w, button_y(13), test_w);
         let last = targets.len() - 1;
@@ -1344,22 +1320,22 @@ impl Window {
 
         // 14. Start with Windows.
         card_box(c, 14);
-        label(c, &mut targets, 14, rows[10].1, t.start_with_windows, None, true);
+        label(c, 14, rows[10].1, t.start_with_windows, Some(t.start_hint));
         toggle(c, &mut targets, 14, v.autostart, Hit::Autostart);
 
         // 15. The icon under "Show hidden icons".
         card_box(c, 15);
-        label(c, &mut targets, 15, rows[11].1, t.tray_icon, None, true);
+        label(c, 15, rows[11].1, t.tray_icon, Some(t.tray_icon_hint));
         toggle(c, &mut targets, 15, v.settings.tray_icon, Hit::TrayIcon);
 
         // 16. Automatic updates.
         card_box(c, 16);
-        label(c, &mut targets, 16, rows[12].1, t.update_auto, None, true);
+        label(c, 16, rows[12].1, t.update_auto, Some(t.update_auto_hint));
         toggle(c, &mut targets, 16, v.settings.auto_update, Hit::AutoUpdate);
 
         // 17. Version and "Check for updates".
         card_box(c, 17);
-        label(c, &mut targets, 17, rows[13].1, &version, (!status.is_empty()).then_some(status.as_str()), false);
+        label(c, 17, rows[13].1, &version, (!status.is_empty()).then_some(status.as_str()));
         push_button(c, &mut targets, Hit::CheckNow, t.menu_check_updates, Some("\u{E895}"), anchor(17).0 - check_w, button_y(17), check_w);
         self.opacity = opacity_track;
         let on = |list: &[(Rgb, bool)], hit: fn(usize) -> Hit| list.iter().position(|o| o.1).map(hit);
@@ -1528,7 +1504,6 @@ mod tests {
     fn enter_and_space_press_the_control_with_the_focus() {
         assert_eq!(pressed_by_key(Some(Hit::Blur), false, false), Some(Hit::Blur));
         assert_eq!(pressed_by_key(Some(Hit::Language), false, true), Some(Hit::Language));
-        assert_eq!(pressed_by_key(Some(Hit::Info(6)), false, true), Some(Hit::Info(6)));
         assert_eq!(pressed_by_key(None, false, true), None);
         assert_eq!(pressed_by_key(Some(Hit::Opacity), false, true), None);
         // In the color panel Enter is Done from anywhere but Cancel; Space only presses the buttons.
