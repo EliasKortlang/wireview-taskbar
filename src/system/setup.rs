@@ -155,6 +155,7 @@ pub fn run(silent: bool) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        drop(DIALOG.with(|d| d.take())); // before the program closes: see the end of widget::run
     }
 }
 
@@ -340,37 +341,71 @@ fn install(autostart: bool) -> Screen {
 }
 
 pub struct Palette {
+    /// Behind everything: nothing, so Windows' Mica shows, or a contrast theme's background.
+    pub page: D2D1_COLOR_F,
     pub text: D2D1_COLOR_F,
     pub secondary: D2D1_COLOR_F,
+    /// Words on a button that can't be used now.
+    pub disabled: D2D1_COLOR_F,
+    pub card: D2D1_COLOR_F,
+    pub card_edge: D2D1_COLOR_F,
     pub layer: D2D1_COLOR_F,
     pub divider: D2D1_COLOR_F,
     pub on_accent: D2D1_COLOR_F,
     pub button: [D2D1_COLOR_F; 3], // rest, hover, pressed
+    pub button_text: [D2D1_COLOR_F; 3],
     pub button_edge: D2D1_COLOR_F,
     pub check_edge: D2D1_COLOR_F,
 }
 
-/// Windows 11's own colors for dialogs (WinUI), in dark and light mode.
-pub fn palette(dark: bool) -> Palette {
-    if dark {
+/// Windows 11's own colors for dialogs (WinUI), in dark and light mode, or a contrast theme's.
+pub fn palette(theme: Theme) -> Palette {
+    if let Some(c) = theme.contrast {
+        let solid = |rgb| color(rgb, 1.0);
         Palette {
+            page: solid(c.window),
+            text: solid(c.text),
+            secondary: solid(c.text),
+            disabled: solid(c.disabled),
+            card: solid(c.window),
+            card_edge: solid(c.text),
+            layer: solid(c.window),
+            divider: solid(c.text),
+            on_accent: solid(c.highlight_text),
+            button: [solid(c.button), solid(c.highlight), solid(c.highlight)],
+            button_text: [solid(c.button_text), solid(c.highlight_text), solid(c.highlight_text)],
+            button_edge: solid(c.button_text),
+            check_edge: solid(c.text),
+        }
+    } else if theme.dark {
+        Palette {
+            page: color(Rgb(0, 0, 0), 0.0),
             text: color(WHITE, 1.0),
             secondary: color(WHITE, 0.786),
+            disabled: color(WHITE, 0.5302),
+            card: color(WHITE, 0.0512),
+            card_edge: color(Rgb(0, 0, 0), 0.1),
             layer: color(Rgb(58, 58, 58), 0.3),
             divider: color(Rgb(0, 0, 0), 0.25),
             on_accent: color(Rgb(0, 0, 0), 1.0),
             button: [color(WHITE, 0.0605), color(WHITE, 0.0837), color(WHITE, 0.0326)],
+            button_text: [color(WHITE, 1.0); 3],
             button_edge: color(WHITE, 0.093),
             check_edge: color(WHITE, 0.6),
         }
     } else {
         Palette {
+            page: color(Rgb(0, 0, 0), 0.0),
             text: color(INK, 1.0),
             secondary: color(Rgb(0, 0, 0), 0.606),
+            disabled: color(WHITE, 1.0),
+            card: color(WHITE, 0.7),
+            card_edge: color(Rgb(0, 0, 0), 0.0578),
             layer: color(WHITE, 0.5),
             divider: color(Rgb(0, 0, 0), 0.0578),
             on_accent: color(WHITE, 1.0),
             button: [color(WHITE, 0.7), color(Rgb(249, 249, 249), 0.5), color(Rgb(249, 249, 249), 0.3)],
+            button_text: [color(INK, 1.0); 3],
             button_edge: color(Rgb(0, 0, 0), 0.1),
             check_edge: color(Rgb(0, 0, 0), 0.45),
         }
@@ -420,7 +455,7 @@ impl Dialog {
     }
 
     fn draw(&mut self) {
-        let p = palette(self.theme.dark);
+        let p = palette(self.theme);
         let accent = self.theme.accent;
         let (u, s) = (|v: f32| px(v, self.scale) as f32, self.scale);
         let t = crate::lang::t();
@@ -457,6 +492,7 @@ impl Dialog {
             return;
         }
         let c = &mut self.canvas;
+        c.fill_round_rect(0.0, 0.0, w, h as f32, 0.0, p.page);
         // The content sits on a layer over the Mica; the buttons on the Mica itself, like WinUI dialogs.
         c.fill_round_rect(0.0, 0.0, w, footer_top, 0.0, p.layer);
         c.fill_round_rect(0.0, footer_top, w, s.max(1.0).round(), 0.0, p.divider);
@@ -483,7 +519,7 @@ impl Dialog {
                 c.fill_round_rect(x, button_y, bw, bh, r, p.button[st]);
                 c.stroke_round_rect(x + 0.5, button_y + 0.5, bw - 1.0, bh - 1.0, r, p.button_edge, 1.0);
             }
-            let ink = if primary { p.on_accent } else { p.text };
+            let ink = if primary { p.on_accent } else { p.button_text[st] };
             c.text(label, TEXT_FONT, 400, BODY * s, x, button_y, bw, bh, Align::Center, ink);
             targets.push((hit, x, button_y, x + bw, button_y + bh));
         };
@@ -516,5 +552,42 @@ impl Dialog {
                 let _ = InvalidateRect(self.hwnd, None, false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Contrast;
+
+    #[test]
+    fn a_contrast_theme_colors_everything_with_its_own_solid_colors() {
+        let c = Contrast {
+            window: Rgb(0, 0, 0),
+            text: Rgb(255, 255, 255),
+            highlight: Rgb(0x8E, 0xE3, 0xF0),
+            highlight_text: Rgb(0x26, 0x3B, 0x50),
+            button: Rgb(1, 1, 1),
+            button_text: Rgb(0xFE, 0xFE, 0xFE),
+            disabled: Rgb(0xA6, 0xA6, 0xA6),
+        };
+        let p = palette(c.theme());
+        let solid = |rgb: Rgb| color(rgb, 1.0);
+        assert_eq!(p.page, solid(c.window)); // no Mica behind the text
+        assert_eq!((p.text, p.secondary), (solid(c.text), solid(c.text)));
+        assert_eq!(p.card_edge, solid(c.text));
+        assert_eq!(p.on_accent, solid(c.highlight_text));
+        assert_eq!(p.disabled, solid(c.disabled));
+        // A button: its own colors, and the highlight's under the mouse.
+        assert_eq!((p.button[0], p.button_text[0]), (solid(c.button), solid(c.button_text)));
+        assert_eq!((p.button[1], p.button_text[1]), (solid(c.highlight), solid(c.highlight_text)));
+    }
+
+    #[test]
+    fn without_one_the_windows_11_colors_stay() {
+        let dark = palette(Theme { dark: true, accent: Rgb(0, 120, 212), contrast: None });
+        assert_eq!(dark.page.a, 0.0); // Mica shows
+        assert_eq!(dark.text, color(WHITE, 1.0));
+        assert_eq!(palette(Theme { dark: false, accent: Rgb(0, 120, 212), contrast: None }).text, color(INK, 1.0));
     }
 }

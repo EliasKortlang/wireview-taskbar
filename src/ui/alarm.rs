@@ -2,7 +2,7 @@
 //! Do Not Disturb, which Windows turns on by itself while a game runs.
 
 use crate::device::Frame;
-use crate::model::number;
+use crate::model::{number, AlarmSound};
 use std::time::{Duration, Instant};
 
 /// The id Windows files the notifications under (also set on the Start menu shortcut).
@@ -54,27 +54,48 @@ pub fn message(frame: &Frame, sep: &str) -> (String, String) {
 
 /// The notification as Windows' toast XML: an alarm, the only kind Do Not Disturb lets through by
 /// itself. It stays on screen until it is closed with Windows' own button, and sounds once.
-pub fn toast_xml(title: &str, text: &str) -> String {
+pub fn toast_xml(title: &str, text: &str, sound: AlarmSound) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let audio = match sound.event().filter(|_| sound.in_toast()) {
+        Some(event) => format!("<audio src=\"ms-winsoundevent:{event}\" loop=\"false\"/>"),
+        None => "<audio silent=\"true\"/>".into(),
+    };
     format!(
         "<toast scenario=\"alarm\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>\
-         <audio src=\"ms-winsoundevent:Notification.Reminder\" loop=\"false\"/>\
+         {audio}\
          <actions><action activationType=\"system\" arguments=\"dismiss\" content=\"\"/></actions></toast>",
         esc(title),
         esc(text)
     )
 }
 
-/// Shows the notification, at high priority.
-pub fn show(title: &str, text: &str) -> windows::core::Result<()> {
+/// Shows the notification, at high priority, with its sound.
+pub fn show(title: &str, text: &str, sound: AlarmSound) -> windows::core::Result<()> {
     use windows::core::HSTRING;
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::*;
     let doc = XmlDocument::new()?;
-    doc.LoadXml(&HSTRING::from(toast_xml(title, text)))?;
+    doc.LoadXml(&HSTRING::from(toast_xml(title, text, sound)))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
     toast.SetPriority(ToastNotificationPriority::High)?;
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?;
+    notifier.Show(&toast)?;
+    if !sound.in_toast() && notifier.Setting()? == NotificationSetting::Enabled {
+        play(sound);
+    }
+    Ok(())
+}
+
+/// Plays the sound by itself; silence stops the one playing.
+pub fn play(sound: AlarmSound) {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+    unsafe {
+        let _ = match sound.event() {
+            Some(event) => PlaySoundW(&HSTRING::from(event), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT),
+            None => PlaySoundW(PCWSTR::null(), None, SND_ASYNC),
+        };
+    }
 }
 
 /// Tells Windows the name to show above the notifications, and files this process under APP_ID.
@@ -135,7 +156,7 @@ mod tests {
 
     #[test]
     fn toast_is_an_alarm_that_gets_through_do_not_disturb() {
-        let xml = toast_xml("A & B", "<1>");
+        let xml = toast_xml("A & B", "<1>", AlarmSound::Alarm(2));
         // Do Not Disturb only lets alarms through; "urgent" needs a permission Windows doesn't give by default.
         assert!(xml.starts_with("<toast scenario=\"alarm\""));
         // An alarm needs a button, else Windows shows it as an ordinary notification.
@@ -144,5 +165,15 @@ mod tests {
         assert!(xml.contains("loop=\"false\""));
         assert!(xml.contains("<text>A &amp; B</text>"));
         assert!(xml.contains("<text>&lt;1&gt;</text>"));
+    }
+
+    #[test]
+    fn toast_plays_the_chosen_sound_or_none() {
+        assert!(toast_xml("", "", AlarmSound::Alarm(1)).contains("<audio src=\"ms-winsoundevent:Notification.Looping.Alarm\" loop=\"false\"/>"));
+        assert!(toast_xml("", "", AlarmSound::Alarm(10)).contains("\"ms-winsoundevent:Notification.Looping.Alarm10\""));
+        // For any other sound Windows would play Alarm 1, so the toast is silent and the widget plays it.
+        for sound in [AlarmSound::Reminder, AlarmSound::Notification, AlarmSound::Message, AlarmSound::Mail, AlarmSound::Silent] {
+            assert!(toast_xml("", "", sound).contains("<audio silent=\"true\"/>"), "{sound:?}");
+        }
     }
 }

@@ -2,7 +2,7 @@
 //! acrylic background, 14 px text, 40 px rows at 125 %, 16 px icons, rounded hover highlights, the
 //! dark edge, centred on the mouse above the taskbar. Arrow keys, Enter and Esc work.
 
-use crate::model::{px, Rect, Rgb, WHITE};
+use crate::model::{px, Rect, Rgb, Theme, WHITE};
 use crate::ui::render::{color, Align, Canvas, ICON_FONT, TEXT_FONT};
 use crate::system::win;
 use windows::core::w;
@@ -72,17 +72,23 @@ struct Colors {
     tint: D2D1_COLOR_F,
     text: D2D1_COLOR_F,
     hover: D2D1_COLOR_F,
+    /// The words on the row under the mouse.
+    hover_text: D2D1_COLOR_F,
     separator: D2D1_COLOR_F,
 }
 
-fn colors(dark: bool) -> Colors {
-    if dark {
-        Colors { tint: color(Rgb(44, 44, 44), 0.96), text: color(WHITE, 1.0), hover: color(WHITE, 0.0605), separator: color(WHITE, 0.0837) }
+fn colors(theme: Theme) -> Colors {
+    if let Some(c) = theme.contrast {
+        let solid = |rgb| color(rgb, 1.0);
+        Colors { tint: solid(c.window), text: solid(c.text), hover: solid(c.highlight), hover_text: solid(c.highlight_text), separator: solid(c.text) }
+    } else if theme.dark {
+        Colors { tint: color(Rgb(44, 44, 44), 0.96), text: color(WHITE, 1.0), hover: color(WHITE, 0.0605), hover_text: color(WHITE, 1.0), separator: color(WHITE, 0.0837) }
     } else {
         Colors {
             tint: color(Rgb(252, 252, 252), 0.85),
             text: color(Rgb(0, 0, 0), 0.894),
             hover: color(Rgb(0, 0, 0), 0.0373),
+            hover_text: color(Rgb(0, 0, 0), 0.894),
             separator: color(Rgb(0, 0, 0), 0.0803),
         }
     }
@@ -96,8 +102,7 @@ struct Menu {
     rect: Rect,
     hover: Option<usize>,
     scale: f32,
-    dark: bool,
-    accent: Rgb,
+    theme: Theme,
 }
 
 pub fn register() {
@@ -141,9 +146,9 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 
 /// Asks Windows to draw the menu's background, edge, corners and shadow the way it draws its own
 /// flyouts: acrylic, rounded, in the taskbar's light or dark mode.
-pub(crate) fn system_look(hwnd: HWND, dark: bool) {
+pub(crate) fn system_look(hwnd: HWND, theme: Theme) {
     unsafe {
-        let dark_mode: i32 = dark as i32;
+        let dark_mode: i32 = theme.dark as i32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode as *const _ as *const _, 4);
         let corners = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as *const _, 4);
@@ -151,33 +156,34 @@ pub(crate) fn system_look(hwnd: HWND, dark: bool) {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop as *const _ as *const _, 4);
         let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        if dark {
-            let edge: u32 = 0x0014_1414; // the dark edge Windows' own dark menus have
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &edge as *const _ as *const _, 4);
-        }
+        let edge: u32 = match theme.contrast {
+            Some(c) => c.text.0 as u32 | (c.text.1 as u32) << 8 | (c.text.2 as u32) << 16,
+            None if theme.dark => 0x0014_1414, // the dark edge Windows' own dark menus have
+            None => 0xFFFF_FFFF,               // Windows' own choice
+        };
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &edge as *const _ as *const _, 4);
     }
 }
 
 /// Shows the menu centred above the mouse and waits for a choice. Returns the chosen command.
 /// `owner` must be the foreground window (so the menu gets the keyboard and closes when it loses it).
-pub fn track(owner: HWND, items: Vec<Item>, scale: f32, dark: bool) -> Option<u32> {
+pub fn track(owner: HWND, items: Vec<Item>, scale: f32, theme: Theme) -> Option<u32> {
     let mut cursor = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut cursor);
     }
-    run(owner, items, scale, dark, crate::model::BLUE, Place::Cursor(cursor))
+    run(owner, items, scale, theme, Place::Cursor(cursor))
 }
 
 /// A drop-down list under `button` (on screen), starting on the selected item. Returns the chosen id.
-pub fn track_list(owner: HWND, items: Vec<Item>, scale: f32, dark: bool, accent: Rgb, button: Rect) -> Option<u32> {
-    run(owner, items, scale, dark, accent, Place::Below(button))
+pub fn track_list(owner: HWND, items: Vec<Item>, scale: f32, theme: Theme, button: Rect) -> Option<u32> {
+    run(owner, items, scale, theme, Place::Below(button))
 }
 
-fn run(owner: HWND, items: Vec<Item>, scale: f32, dark: bool, accent: Rgb, place: Place) -> Option<u32> {
+fn run(owner: HWND, items: Vec<Item>, scale: f32, theme: Theme, place: Place) -> Option<u32> {
     let screen = win::monitor_rect(win::monitor_of(owner), false)?;
     let work = win::monitor_rect(win::monitor_of(owner), true).unwrap_or(screen);
-    let mut menu = Menu::new(items, scale, dark, place, screen, work)?;
-    menu.accent = accent;
+    let mut menu = Menu::new(items, scale, theme, place, screen, work)?;
     menu.show(owner)?;
     let root = menu.hwnd;
     unsafe {
@@ -186,6 +192,7 @@ fn run(owner: HWND, items: Vec<Item>, scale: f32, dark: bool, accent: Rgb, place
     let mut chosen = None;
     let mut msg = MSG::default();
     let start_fg = unsafe { GetForegroundWindow() };
+    let mut mouse = cursor_pos();
     loop {
         unsafe {
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -195,8 +202,13 @@ fn run(owner: HWND, items: Vec<Item>, scale: f32, dark: bool, accent: Rgb, place
         }
         match msg.message {
             WM_MOUSEMOVE => {
-                let hit = menu.hit(cursor_pos());
-                menu.set_hover(hit);
+                // Windows also sends this when only the menu appeared: then the keyboard's row stays.
+                let now = cursor_pos();
+                if now != mouse {
+                    mouse = now;
+                    let hit = menu.hit(now);
+                    menu.set_hover(hit);
+                }
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => {
                 if !menu.rect.contains(cursor_pos()) {
@@ -294,7 +306,7 @@ impl Menu {
 
     /// Lays the menu out: centred on the mouse just above the taskbar, or under (or else above) a
     /// drop-down button; always kept on the screen.
-    fn new(items: Vec<Item>, scale: f32, dark: bool, place: Place, screen: Rect, work: Rect) -> Option<Menu> {
+    fn new(items: Vec<Item>, scale: f32, theme: Theme, place: Place, screen: Rect, work: Rect) -> Option<Menu> {
         let mut canvas = Canvas::new().ok()?;
         let u = |v: f32| Self::u(scale, v);
         let text_w = items.iter().map(|i| canvas.measure(&i.label, TEXT_FONT, 400, FONT * scale).0).fold(0.0, f32::max);
@@ -318,7 +330,7 @@ impl Menu {
         let x = x.min(screen.right - margin - box_w).max(screen.left + margin);
         let y = y.max(screen.top + margin);
         let hover = items.iter().position(|i| i.selected);
-        Some(Menu { items, hwnd: HWND::default(), canvas, rect: Rect { left: x, top: y, right: x + box_w, bottom: y + box_h }, hover, scale, dark, accent: crate::model::BLUE })
+        Some(Menu { items, hwnd: HWND::default(), canvas, rect: Rect { left: x, top: y, right: x + box_w, bottom: y + box_h }, hover, scale, theme })
     }
 
     fn show(&mut self, owner: HWND) -> Option<()> {
@@ -339,7 +351,7 @@ impl Menu {
                 None,
             )
             .ok()?;
-            system_look(self.hwnd, self.dark);
+            system_look(self.hwnd, self.theme);
             SendMessageW(self.hwnd, WM_NCACTIVATE, WPARAM(1), LPARAM(0));
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.canvas.dc().0 as isize);
         }
@@ -412,7 +424,7 @@ impl Menu {
 
     /// Draws the menu's content on a transparent picture; Windows' acrylic shows through around it.
     fn draw(&mut self) {
-        let c = colors(self.dark);
+        let c = colors(self.theme);
         let s = self.scale;
         let u = |v: f32| Self::u(s, v);
         let tops = self.row_offsets();
@@ -430,20 +442,23 @@ impl Menu {
                 canvas.fill_round_rect(0.0, (top + row_h / 2.0).floor(), bw, 1.0, 0.0, c.separator);
                 continue;
             }
+            // In a contrast theme only the row under the mouse is filled: the chosen one has its pill.
+            let filled = self.hover == Some(i) || (item.selected && self.theme.contrast.is_none());
+            let text = if self.hover == Some(i) { c.hover_text } else { c.text };
             let (inset, inset_v) = (u(INSET), u(HIGHLIGHT_INSET_V));
-            if self.hover == Some(i) || item.selected {
+            if filled {
                 canvas.fill_round_rect(inset, top + inset_v, bw - 2.0 * inset, row_h - 2.0 * inset_v, u(HIGHLIGHT_RADIUS), c.hover);
             }
             if item.selected {
                 // The accent pill at the left of the chosen item.
                 let pill_h = u(16.0);
-                canvas.fill_round_rect(inset, top + ((row_h - pill_h) / 2.0).round(), u(3.0), pill_h, u(1.5), color(self.accent, 1.0));
+                canvas.fill_round_rect(inset, top + ((row_h - pill_h) / 2.0).round(), u(3.0), pill_h, u(1.5), if self.hover == Some(i) && self.theme.contrast.is_some() { c.hover_text } else { color(self.theme.accent, 1.0) });
             }
             if let Some(glyph) = item.icon {
                 let size = u(ICON);
-                canvas.text(glyph, ICON_FONT, 400, size, icon_left, top + ((row_h - size) / 2.0).round(), size, size, Align::Center, c.text);
+                canvas.text(glyph, ICON_FONT, 400, size, icon_left, top + ((row_h - size) / 2.0).round(), size, size, Align::Center, text);
             }
-            canvas.text(&item.label, TEXT_FONT, 400, FONT * s, text_left, top, bw - text_left, row_h, Align::Left, c.text);
+            canvas.text(&item.label, TEXT_FONT, 400, FONT * s, text_left, top, bw - text_left, row_h, Align::Left, text);
         }
         if canvas.end().is_ok() && !self.hwnd.is_invalid() {
             unsafe {
@@ -468,11 +483,12 @@ mod tests {
         ]
     }
 
+    const DARK: Theme = Theme { dark: true, accent: crate::model::BLUE, contrast: None };
     const SCREEN: Rect = Rect { left: 0, top: 0, right: 2560, bottom: 1440 };
     const WORK: Rect = Rect { left: 0, top: 0, right: 2560, bottom: 1380 };
 
     fn at(x: i32, y: i32, scale: f32) -> Menu {
-        Menu::new(sample(), scale, true, Place::Cursor(POINT { x, y }), SCREEN, WORK).unwrap()
+        Menu::new(sample(), scale, DARK, Place::Cursor(POINT { x, y }), SCREEN, WORK).unwrap()
     }
 
     fn list() -> Vec<Item> {
@@ -482,7 +498,7 @@ mod tests {
     #[test]
     fn a_list_opens_under_its_button_at_least_as_wide() {
         let button = Rect { left: 1000, top: 300, right: 1300, bottom: 340 };
-        let m = Menu::new(list(), 1.0, true, Place::Below(button), SCREEN, WORK).unwrap();
+        let m = Menu::new(list(), 1.0, DARK, Place::Below(button), SCREEN, WORK).unwrap();
         assert_eq!(m.rect.left, 1000);
         assert_eq!(m.rect.top, 344);
         assert!(m.rect.width() >= 300);
@@ -493,7 +509,7 @@ mod tests {
     #[test]
     fn a_list_near_the_bottom_opens_above_its_button() {
         let button = Rect { left: 1000, top: 1330, right: 1300, bottom: 1370 };
-        let m = Menu::new(list(), 1.0, true, Place::Below(button), SCREEN, WORK).unwrap();
+        let m = Menu::new(list(), 1.0, DARK, Place::Below(button), SCREEN, WORK).unwrap();
         assert_eq!(m.rect.bottom, 1326);
     }
 

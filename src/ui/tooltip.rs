@@ -1,6 +1,6 @@
 //! The hover box, drawn like Windows 11's: rounded, soft shadow, in the taskbar's light or dark mode.
 
-use crate::model::{graph_lines, graph_top, hover_anchor_x, hover_bar_heights, number, px, Rect, Rgb, RED};
+use crate::model::{graph_lines, graph_top, hover_anchor_x, hover_bar_heights, hover_box_x, number, px, Rect, Rgb, Theme, RED};
 use crate::ui::render::{color, Align, Canvas, TEXT_FONT};
 use crate::system::win;
 use windows::core::w;
@@ -27,6 +27,12 @@ fn graph_block(graph: Option<&Graph>, gap: f32, bars_block: f32, spacing: f32, l
         Some(_) => gap + bars_block - spacing,
         None => 0.0,
     }
+}
+
+/// How solid the box's own color is over the blur. Never less than what Windows' own menus keep their
+/// text readable with, whatever lies behind them.
+fn blur_fill(opacity: u8) -> f32 {
+    0.6 + 0.4 * opacity.min(100) as f32 / 100.0
 }
 
 unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -58,7 +64,7 @@ pub struct Tip {
     /// How much of the box's own color lies over the blur, in percent.
     pub opacity: u8,
     /// The light or dark look the blur was last given.
-    look: Option<bool>,
+    look: Option<Theme>,
 }
 
 impl Drop for Tip {
@@ -90,13 +96,13 @@ impl Tip {
     }
 
     /// Shows the box above the widget, centred on the mouse (or the widget's nearest edge).
-    pub fn show(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, widget: Rect, dark: bool) {
+    pub fn show(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, widget: Rect, theme: Theme) {
         let mut cursor = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
         }
         self.anchor = Some((widget, hover_anchor_x(widget, cursor.x)));
-        self.draw(lines, graph, scale, dark);
+        self.draw(lines, graph, scale, theme);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -105,9 +111,9 @@ impl Tip {
     }
 
     /// New values while it's open.
-    pub fn update(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, dark: bool) {
+    pub fn update(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, theme: Theme) {
         if self.shown {
-            self.draw(lines, graph, scale, dark);
+            self.draw(lines, graph, scale, theme);
         }
     }
 
@@ -123,9 +129,12 @@ impl Tip {
         self.shown = false;
     }
 
-    fn draw(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, dark: bool) {
+    fn draw(&mut self, lines: &[String], graph: Option<&Graph>, scale: f32, theme: Theme) {
         let Some((widget, cursor_x)) = self.anchor else { return };
-        let (background, border, ink) = if dark {
+        let dark = theme.dark;
+        let (background, border, ink) = if let Some(c) = theme.contrast {
+            (c.window, c.text, c.text)
+        } else if dark {
             (Rgb(44, 44, 44), Rgb(70, 70, 70), Rgb(255, 255, 255))
         } else {
             (Rgb(249, 249, 249), Rgb(229, 229, 229), Rgb(26, 26, 26))
@@ -134,8 +143,11 @@ impl Tip {
         let (pad_x, pad_y) = (px(9.0, scale) as f32, px(6.0, scale) as f32);
         // Windows draws the blurred box's shadow and edge itself.
         let shadow = if self.blurred { 0 } else { px(6.0, scale) };
-        let fill = if self.blurred { self.opacity.min(100) as f32 / 100.0 } else { 1.0 };
-        let radius = px(6.0, scale) as f32;
+        // A contrast theme wants its own solid background, and nothing faint in the graph.
+        let solid = theme.contrast.is_some();
+        let faint = |alpha: f32| color(ink, if solid { 1.0 } else { alpha });
+        let fill = if self.blurred && !solid { blur_fill(self.opacity) } else { 1.0 };
+        let radius = px(8.0, scale) as f32; // a flyout's corners in Windows 11
 
         let mut text_w: f32 = 0.0;
         let mut line_h: f32 = self.canvas.measure("Wire", TEXT_FONT, 400, font).1;
@@ -157,11 +169,9 @@ impl Tip {
         let box_h = (line_h * lines.len() as f32 + graph_block + 2.0 * pad_y).ceil() as i32;
         let (w, h) = (box_w + 2 * shadow, box_h + 2 * shadow);
 
-        // Above the widget, centred on the mouse, kept on the screen.
-        let screen = win::monitor_rect(win::monitor_of(self.hwnd), false)
-            .or_else(|| win::monitor_rect(win::monitor_of(win::find("Shell_TrayWnd")), false))
-            .unwrap_or(Rect { left: 0, top: 0, right: 10000, bottom: 10000 });
-        let box_x = (cursor_x - box_w / 2).clamp(screen.left + 4, (screen.right - 4 - box_w).max(screen.left + 4));
+        // Above the widget, centred on the mouse, kept on the widget's screen.
+        let screen = win::monitor_rect(win::monitor_at(widget), false).unwrap_or(widget);
+        let box_x = hover_box_x(screen, cursor_x, box_w);
         let box_y = widget.top - px(10.0, scale) - box_h;
 
         let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
@@ -185,7 +195,12 @@ impl Tip {
         for (i, line) in lines.iter().enumerate() {
             let c = if i == 0 && line == crate::lang::t().hover_imbalance { self.warning } else { ink };
             let y = sy + pad_y + i as f32 * line_h;
-            self.canvas.text(line, TEXT_FONT, 400, font, sx + pad_x, y, text_w + 1.0, line_h, Align::Left, color(c, 1.0));
+            // A wire's volts stand under each other, at the right.
+            let (left, right) = line.split_once("  ").unwrap_or((line, ""));
+            self.canvas.text(left, TEXT_FONT, 400, font, sx + pad_x, y, text_w + 1.0, line_h, Align::Left, color(c, 1.0));
+            if !right.is_empty() {
+                self.canvas.text(right, TEXT_FONT, 400, font, sx + pad_x, y, text_w, line_h, Align::Right, color(c, 1.0));
+            }
         }
         if let Some(g) = graph {
             let gx = sx + pad_x;
@@ -202,15 +217,15 @@ impl Tip {
                     self.canvas.fill_round_rect(x, bars_y, bar_w, bars_h, radius, color(ink, 0.08));
                     self.canvas.fill_round_rect(x, bars_y + bars_h - h, bar_w, *h, radius.min(h / 2.0), bar_color);
                     let label = number(now[i], 1, &g.sep);
-                    self.canvas.text(&label, TEXT_FONT, 400, font, gx + slot * i as f32, bars_y + bars_h + px(4.0, scale) as f32, slot, line_h, Align::Center, color(ink, 0.8));
+                    self.canvas.text(&label, TEXT_FONT, 400, font, gx + slot * i as f32, bars_y + bars_h + px(4.0, scale) as f32, slot, line_h, Align::Center, faint(0.8));
                 }
             }
             // The last minute, unless it is turned off.
             if g.chart {
                 let cap_y = bars_y + bars_block;
-                let faint = color(ink, 0.45);
-                self.canvas.text(crate::lang::t().graph_caption, TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Left, faint);
-                self.canvas.text(&format!("{} A", top), TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Right, faint);
+                let caption = faint(0.45);
+                self.canvas.text(crate::lang::t().graph_caption, TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Left, caption);
+                self.canvas.text(&format!("{} A", top), TEXT_FONT, 400, font, gx, cap_y, graph_w, line_h, Align::Right, caption);
                 let gy = cap_y + line_h;
                 // Grid: the bottom (0 A) and halfway.
                 self.canvas.fill_round_rect(gx, gy + graph_h - 1.0, graph_w, 1.0, 0.0, color(ink, 0.18));
@@ -225,7 +240,7 @@ impl Tip {
                         continue;
                     }
                     for run in runs {
-                        self.canvas.polyline(run, gx, gy, color(ink, 0.35), line_w);
+                        self.canvas.polyline(run, gx, gy, faint(0.35), line_w);
                     }
                 }
                 if let Some(i) = hi {
@@ -244,10 +259,10 @@ impl Tip {
             return;
         }
         unsafe {
-            if self.look != Some(dark) {
-                crate::ui::popup::system_look(self.hwnd, dark);
+            if self.look != Some(theme) {
+                crate::ui::popup::system_look(self.hwnd, theme);
                 SendMessageW(self.hwnd, WM_NCACTIVATE, WPARAM(1), LPARAM(0));
-                self.look = Some(dark);
+                self.look = Some(theme);
             }
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.canvas.dc().0 as isize);
             let _ = SetWindowPos(self.hwnd, None, box_x, box_y, box_w, box_h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -263,6 +278,13 @@ mod tests {
 
     fn graph(chart: bool) -> Graph {
         Graph { history: vec![Some([1.0; 6])], color: Rgb(0, 120, 212), imbalance: false, sep: ",".into(), chart }
+    }
+
+    #[test]
+    fn the_blur_never_takes_over() {
+        for (opacity, fill) in [(0, 0.6), (50, 0.8), (100, 1.0), (255, 1.0)] {
+            assert!((blur_fill(opacity) - fill).abs() < 0.001, "{opacity}");
+        }
     }
 
     #[test]

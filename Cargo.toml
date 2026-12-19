@@ -1,6 +1,6 @@
 [package]
 name = "wireview-taskbar"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Thermal Grizzly WireView Pro II per-wire current on the Windows 11 taskbar"
 license = "MIT"
@@ -29,6 +29,7 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",

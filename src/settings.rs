@@ -1,7 +1,7 @@
 //! The user's choices, saved in %APPDATA%\WireViewTaskbar\settings.json, and "Start with Windows".
 
 use crate::lang::Lang;
-use crate::model::{BarColor, Rgb, SecondLine, Style, TextWeight, ThemeMode};
+use crate::model::{AlarmSound, BarColor, Rgb, SecondLine, Style, TextWeight, ThemeMode};
 use crate::device::serial::read_string;
 use std::path::PathBuf;
 use windows::core::HSTRING;
@@ -20,6 +20,8 @@ pub struct Settings {
     pub display: u8,
     /// A Windows notification when the imbalance alarm goes off.
     pub notify: bool,
+    /// The sound of that notification.
+    pub alarm_sound: AlarmSound,
     /// What the two-line style shows under the highest wire.
     pub second_line: SecondLine,
     /// The language of menus and windows; None follows Windows.
@@ -40,11 +42,13 @@ pub struct Settings {
     pub tray_icon: bool,
     /// The last minute as a graph in the status dot's hover box.
     pub dot_graph: bool,
+    /// Whether a double-click opens the WireView app; None until chosen: then it does once the app is linked.
+    pub double_click: Option<bool>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70, tray_icon: true, dot_graph: true }
+        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, alarm_sound: AlarmSound::Alarm(1), second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70, tray_icon: true, dot_graph: true, double_click: None }
     }
 }
 
@@ -106,6 +110,11 @@ impl Settings {
                 s.second_line = l;
             }
         }
+        if let Some(v) = string_value(json, "AlarmSound") {
+            if let Some(a) = AlarmSound::ALL.into_iter().find(|a| a.name() == v) {
+                s.alarm_sound = a;
+            }
+        }
         s.blur = flag_set(json, "HoverBlur");
         if let Some(n) = number_value(json, "HoverOpacity") {
             s.blur_opacity = n.min(100) as u8;
@@ -114,7 +123,17 @@ impl Settings {
         s.notify = flag(json, "AlarmNotification");
         s.tray_icon = flag(json, "TrayIcon");
         s.dot_graph = flag(json, "DotGraph");
+        s.double_click = match string_value(json, "DoubleClickOpensApp") {
+            Some("On") => Some(true),
+            Some("Off") => Some(false),
+            _ => None,
+        };
         s
+    }
+
+    /// Whether a double-click opens the WireView app, given whether its location is known.
+    pub fn opens_app(&self, app_linked: bool) -> bool {
+        self.double_click.unwrap_or(app_linked)
     }
 
     /// The color the alarm is shown in.
@@ -125,7 +144,7 @@ impl Settings {
     pub fn to_json(self) -> String {
         let custom = if let BarColor::Custom(c) = self.color { c } else { self.custom };
         format!(
-            "{{\n  \"Color\": \"{}\",\n  \"CustomColor\": \"{}\",\n  \"WarningColor\": \"{}\",\n  \"CustomWarningColor\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {},\n  \"SecondLine\": \"{}\",\n  \"Language\": \"{}\",\n  \"SettingsWindow\": \"{}x{}\",\n  \"HoverBlur\": {},\n  \"HoverOpacity\": {},\n  \"TrayIcon\": {},\n  \"DotGraph\": {}\n}}\n",
+            "{{\n  \"Color\": \"{}\",\n  \"CustomColor\": \"{}\",\n  \"WarningColor\": \"{}\",\n  \"CustomWarningColor\": \"{}\",\n  \"Style\": \"{}\",\n  \"TextWeight\": \"{}\",\n  \"AutoUpdate\": {},\n  \"Theme\": \"{}\",\n  \"Display\": \"{}\",\n  \"AlarmNotification\": {},\n  \"AlarmSound\": \"{}\",\n  \"SecondLine\": \"{}\",\n  \"Language\": \"{}\",\n  \"SettingsWindow\": \"{}x{}\",\n  \"HoverBlur\": {},\n  \"HoverOpacity\": {},\n  \"TrayIcon\": {},\n  \"DotGraph\": {},\n  \"DoubleClickOpensApp\": \"{}\"\n}}\n",
             self.color.name(),
             hex(custom),
             if self.warning.is_some() { "Custom" } else { "Red" },
@@ -136,6 +155,7 @@ impl Settings {
             self.theme.name(),
             if self.display == 0 { "Main".to_string() } else { format!("Display {}", self.display) },
             self.notify,
+            self.alarm_sound.name(),
             self.second_line.name(),
             self.language.map_or("System", Lang::code),
             self.window.0,
@@ -143,7 +163,12 @@ impl Settings {
             self.blur,
             self.blur_opacity,
             self.tray_icon,
-            self.dot_graph
+            self.dot_graph,
+            match self.double_click {
+                None => "Auto",
+                Some(true) => "On",
+                Some(false) => "Off",
+            }
         )
     }
 
@@ -249,6 +274,16 @@ mod tests {
     }
 
     #[test]
+    fn alarm_sound_is_saved() {
+        assert_eq!(Settings::default().alarm_sound, AlarmSound::Alarm(1));
+        for sound in AlarmSound::ALL {
+            let s = Settings { alarm_sound: sound, ..Settings::default() };
+            assert_eq!(Settings::parse(&s.to_json()).alarm_sound, sound);
+        }
+        assert_eq!(Settings::parse("{\"AlarmSound\": \"Alarm 11\"}").alarm_sound, AlarmSound::Alarm(1));
+    }
+
+    #[test]
     fn second_line_choice_is_saved() {
         assert_eq!(Settings::default().second_line, SecondLine::Power);
         let s = Settings { second_line: SecondLine::Sensor2, ..Settings::default() };
@@ -304,6 +339,21 @@ mod tests {
     }
 
     #[test]
+    fn double_click_opens_the_app_once_it_is_linked_unless_chosen_otherwise() {
+        let auto = Settings::default();
+        assert_eq!(auto.double_click, None);
+        assert!(!auto.opens_app(false)); // off until the app is linked
+        assert!(auto.opens_app(true));
+        let off = Settings { double_click: Some(false), ..Settings::default() };
+        assert!(!off.opens_app(true));
+        assert!(!Settings::parse(&off.to_json()).opens_app(true));
+        let on = Settings { double_click: Some(true), ..Settings::default() };
+        assert_eq!(Settings::parse(&on.to_json()).double_click, Some(true));
+        assert_eq!(Settings::parse(&auto.to_json()).double_click, None);
+        assert_eq!(Settings::parse("{}").double_click, None); // an old file
+    }
+
+    #[test]
     fn dot_graph_shows_unless_turned_off() {
         assert!(Settings::default().dot_graph);
         assert!(Settings::parse("{}").dot_graph); // an old file
@@ -336,7 +386,7 @@ mod tests {
 
     #[test]
     fn defaults() {
-        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70, tray_icon: true, dot_graph: true });
+        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, alarm_sound: AlarmSound::Alarm(1), second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70, tray_icon: true, dot_graph: true, double_click: None });
     }
 
     #[test]

@@ -164,12 +164,16 @@ pub fn run(demo_imbalance: bool) {
         if settings.tray_icon {
             tray::add(hwnd);
         }
+        WIDGET.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
         SetTimer(hwnd, TIMER_LAYOUT, 250, None);
         SetTimer(hwnd, TIMER_AUTO_UPDATE, AUTO_UPDATE_FIRST_MS, None);
         // Clicking the taskbar brings it in front of the widget: react to that at once, and to any
         // change in window order, instead of waiting for the next check. Waiting shows as a blink.
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
         SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, None, Some(on_reorder), 0, 0, WINEVENT_OUTOFCONTEXT);
+        // A window going full screen (or back) and the tray changing width: follow at once, like the
+        // taskbar's own buttons, instead of at the next check.
+        SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_location), 0, 0, WINEVENT_OUTOFCONTEXT);
         with_app(|app| app.update_placement());
         start_reader(hwnd);
 
@@ -178,6 +182,10 @@ pub fn run(demo_imbalance: bool) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Let go of every window's drawing now. Left for Windows to clean up while the program is
+        // already closing, Direct2D crashes: the threads it waits for are gone by then.
+        crate::ui::settings_window::close();
+        drop(APP.with(|a| a.take()));
     }
 }
 
@@ -202,6 +210,7 @@ fn start_reader(hwnd: HWND) {
 }
 
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    tray_poke();
     with_app(|app| {
         app.update_placement();
         // Explorer may raise itself again a moment later.
@@ -211,7 +220,31 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
 
 unsafe extern "system" fn on_reorder(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
     with_app(|app| {
-        if app.shown && !app.menu_open && win::is_above(app.taskbar, app.hwnd) {
+        // Also when a window comes over the taskbar: then the widget goes with it.
+        if !app.menu_open {
+            app.update_placement();
+        }
+    });
+}
+
+unsafe extern "system" fn on_location(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || hwnd.is_invalid() {
+        return; // the mouse pointer, a caret, a part of a window
+    }
+    with_app(|app| {
+        if app.menu_open || hwnd == app.hwnd {
+            return;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if root == app.taskbar {
+            // The tray got wider or narrower. On another display only its other parts say so, for
+            // instance when the Do Not Disturb bell comes or goes next to the clock.
+            tray_poke();
+            app.update_placement();
+        } else if root == hwnd && (!app.shown || win::rect_of(hwnd).is_some_and(|r| win::monitor_rect(win::monitor_of(hwnd), false).is_some_and(|m| covers(r, m)))) {
+            // Full screen now, or perhaps no longer: Windows also shows or hides the Do Not Disturb
+            // bell next to the clock then.
+            tray_poke();
             app.update_placement();
         }
     });
@@ -254,9 +287,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_app(|app| app.update_checked(check, asked));
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            // Without the double-click there's nothing to wait for: one click opens the hover box.
+            with_app(|app| {
+                if !app.opens_app() {
+                    app.show_tip();
+                }
+            });
+            LRESULT(0)
+        }
         WM_LBUTTONDBLCLK => {
-            with_app(|app| app.hide_tip());
-            crate::system::wireview_app::open(hwnd);
+            let opens = with_app(|app| {
+                let opens = app.opens_app();
+                if opens {
+                    app.hide_tip();
+                }
+                opens
+            });
+            if opens == Some(true) {
+                crate::system::wireview_app::open(hwnd);
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -297,6 +347,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     app.render();
                 }
             });
+            // The settings window may have been told before the widget knew the new look.
+            crate::ui::settings_window::theme_changed();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_RBUTTONUP => {
@@ -348,17 +400,17 @@ impl App {
         if self.alarm.update(alarm, std::time::Instant::now()) && self.settings.notify {
             if let Some(f) = &self.state.frame {
                 let (title, text) = crate::ui::alarm::message(f, &self.separator);
-                let _ = crate::ui::alarm::show(&title, &text);
+                let _ = crate::ui::alarm::show(&title, &text, self.settings.alarm_sound);
             }
         }
         self.render();
         let graph = self.graph();
         let lines = self.hover_lines();
-        let (scale, dark) = (self.scale, self.settings.theme.dark(self.theme.dark));
+        let (scale, theme) = (self.scale, self.ui_theme());
         let message_shown = self.message_shown;
         if let Some(tip) = self.styled_tip() {
             if tip.visible() && !message_shown {
-                tip.update(&lines, graph.as_ref(), scale, dark);
+                tip.update(&lines, graph.as_ref(), scale, theme);
             }
         }
     }
@@ -400,9 +452,9 @@ impl App {
         let lines = self.hover_lines();
         let graph = self.graph();
         self.message_shown = false;
-        let (scale, dark) = (self.scale, self.settings.theme.dark(self.theme.dark));
+        let (scale, theme) = (self.scale, self.ui_theme());
         if let Some(tip) = self.styled_tip() {
-            tip.show(&lines, graph.as_ref(), scale, bounds, dark);
+            tip.show(&lines, graph.as_ref(), scale, bounds, theme);
         }
     }
 
@@ -419,9 +471,9 @@ impl App {
         if !self.shown {
             return;
         }
-        let (scale, dark) = (self.scale, self.settings.theme.dark(self.theme.dark));
+        let (scale, theme) = (self.scale, self.ui_theme());
         if let Some(tip) = self.styled_tip() {
-            tip.show(&[text.to_string()], None, scale, bounds, dark);
+            tip.show(&[text.to_string()], None, scale, bounds, theme);
             self.message_shown = true;
         }
         unsafe {
@@ -484,6 +536,11 @@ impl App {
             }
         }
         crate::ui::settings_window::refresh();
+    }
+
+    /// Whether a double-click opens the WireView app.
+    fn opens_app(&self) -> bool {
+        self.settings.opens_app(crate::system::wireview_app::known().is_some())
     }
 
     pub fn hide_tip(&mut self) {
@@ -604,8 +661,8 @@ impl App {
     /// Whether a window covers the taskbar and its whole screen (a full-screen game or video): then the
     /// taskbar is out of sight, and the widget goes too.
     fn fullscreen_app_on(&self, taskbar: HWND, monitor: Rect) -> bool {
-        let over = win::window_over(taskbar).filter(|&w| w != self.hwnd).and_then(win::rect_of);
-        hides_taskbar(over, monitor)
+        let over: Vec<Rect> = win::windows_over(taskbar).into_iter().filter(|&w| w != self.hwnd).filter_map(win::rect_of).collect();
+        hides_taskbar(&over, monitor)
     }
 
     /// Draws the current look. Nothing is drawn until the widget has a place, so it never flashes at (0,0).
@@ -724,6 +781,19 @@ pub fn paint(canvas: &mut Canvas, settings: Settings, state: &ReadingState, hist
 /// none), and which taskbar it should look at.
 static TRAY_FOUND: std::sync::Mutex<Option<(isize, Rect, Option<i32>)>> = std::sync::Mutex::new(None);
 static TRAY_WANTED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// The widget window, so the clock watcher can tell it about a change at once.
+static WIDGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static TRAY_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+static TRAY_POKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Something happened that can change the clock area's width (a window going full screen turns on
+/// Do Not Disturb, whose bell sits next to the clock): ask again at once and a few times right after.
+fn tray_poke() {
+    *TRAY_POKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    if let Some(t) = TRAY_THREAD.get() {
+        t.unpark();
+    }
+}
 
 /// Asks for a taskbar's clock position and gives the last answer. The question goes to UI Automation
 /// on a thread of its own: it waits on Explorer, and waiting on the widget's own thread let clicks and
@@ -733,7 +803,7 @@ fn tray_watch(taskbar: HWND) -> Option<(isize, Rect, Option<i32>)> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     TRAY_WANTED.store(taskbar.0 as isize, std::sync::atomic::Ordering::Relaxed);
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("clock".into()).spawn(|| {
+        let spawned = std::thread::Builder::new().name("clock".into()).spawn(|| {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
@@ -744,16 +814,27 @@ fn tray_watch(taskbar: HWND) -> Option<(isize, Rect, Option<i32>)> {
                     let left = tray_left_of(&win::tray_parts(taskbar), tb);
                     let mut found = TRAY_FOUND.lock().unwrap_or_else(|e| e.into_inner());
                     let same = matches!(*found, Some((h, r, _)) if h == wanted && r == tb);
+                    let changed = *found != Some((wanted, tb, left));
                     if left.is_some() || !same {
                         *found = Some((wanted, tb, left));
+                        if changed {
+                            let widget = HWND(WIDGET.load(std::sync::atomic::Ordering::Relaxed) as *mut _);
+                            unsafe {
+                                let _ = PostMessageW(widget, WM_TIMER, WPARAM(TIMER_LAYOUT), LPARAM(0));
+                            }
+                        }
                     }
                 }
-                // Quick while there's no answer yet, then every few seconds: the clock's width changes
-                // with the time.
+                // Quick while there's no answer yet or just after a poke, else every few seconds: the
+                // clock's width changes with the time.
                 let answered = matches!(*TRAY_FOUND.lock().unwrap_or_else(|e| e.into_inner()), Some((h, _, _)) if h == wanted);
-                std::thread::sleep(std::time::Duration::from_millis(if answered { 3000 } else { 250 }));
+                let poked = TRAY_POKED.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed().as_millis() as u64);
+                std::thread::park_timeout(std::time::Duration::from_millis(tray_pause(poked, answered)));
             }
         });
+        if let Ok(handle) = spawned {
+            let _ = TRAY_THREAD.set(handle.thread().clone());
+        }
     });
     *TRAY_FOUND.lock().unwrap_or_else(|e| e.into_inner())
 }
