@@ -48,7 +48,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, alarm_sound: AlarmSound::Reminder, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70, tray_icon: true, dot_graph: true, double_click: None }
+        Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, alarm_sound: AlarmSound::Alarm(1), second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70, tray_icon: true, dot_graph: true, double_click: None }
     }
 }
 
@@ -275,12 +275,12 @@ mod tests {
 
     #[test]
     fn alarm_sound_is_saved() {
-        assert_eq!(Settings::default().alarm_sound, AlarmSound::Reminder);
+        assert_eq!(Settings::default().alarm_sound, AlarmSound::Alarm(1));
         for sound in AlarmSound::ALL {
             let s = Settings { alarm_sound: sound, ..Settings::default() };
             assert_eq!(Settings::parse(&s.to_json()).alarm_sound, sound);
         }
-        assert_eq!(Settings::parse("{\"AlarmSound\": \"Alarm 11\"}").alarm_sound, AlarmSound::Reminder);
+        assert_eq!(Settings::parse("{\"AlarmSound\": \"Alarm 11\"}").alarm_sound, AlarmSound::Alarm(1));
     }
 
     #[test]
@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     fn defaults() {
-        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, alarm_sound: AlarmSound::Reminder, second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70, tray_icon: true, dot_graph: true, double_click: None });
+        assert_eq!(Settings::default(), Settings { color: BarColor::Blue, style: Style::BarsHighest, weight: TextWeight::Semibold, auto_update: true, theme: ThemeMode::System, display: 0, notify: true, alarm_sound: AlarmSound::Alarm(1), second_line: SecondLine::Power, language: None, custom: Rgb(0, 120, 212), warning: None, warning_custom: crate::model::RED, window: (0, 0), blur: false, blur_opacity: 70, tray_icon: true, dot_graph: true, double_click: None });
     }
 
     #[test]

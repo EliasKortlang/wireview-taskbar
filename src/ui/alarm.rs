@@ -56,7 +56,7 @@ pub fn message(frame: &Frame, sep: &str) -> (String, String) {
 /// itself. It stays on screen until it is closed with Windows' own button, and sounds once.
 pub fn toast_xml(title: &str, text: &str, sound: AlarmSound) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-    let audio = match sound.event() {
+    let audio = match sound.event().filter(|_| sound.in_toast()) {
         Some(event) => format!("<audio src=\"ms-winsoundevent:{event}\" loop=\"false\"/>"),
         None => "<audio silent=\"true\"/>".into(),
     };
@@ -69,7 +69,7 @@ pub fn toast_xml(title: &str, text: &str, sound: AlarmSound) -> String {
     )
 }
 
-/// Shows the notification, at high priority.
+/// Shows the notification, at high priority, with its sound.
 pub fn show(title: &str, text: &str, sound: AlarmSound) -> windows::core::Result<()> {
     use windows::core::HSTRING;
     use windows::Data::Xml::Dom::XmlDocument;
@@ -78,10 +78,15 @@ pub fn show(title: &str, text: &str, sound: AlarmSound) -> windows::core::Result
     doc.LoadXml(&HSTRING::from(toast_xml(title, text, sound)))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
     toast.SetPriority(ToastNotificationPriority::High)?;
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?;
+    notifier.Show(&toast)?;
+    if !sound.in_toast() && notifier.Setting()? == NotificationSetting::Enabled {
+        play(sound);
+    }
+    Ok(())
 }
 
-/// Plays the sound by itself, for choosing one; silence stops the one playing.
+/// Plays the sound by itself; silence stops the one playing.
 pub fn play(sound: AlarmSound) {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
@@ -164,10 +169,11 @@ mod tests {
 
     #[test]
     fn toast_plays_the_chosen_sound_or_none() {
-        assert!(toast_xml("", "", AlarmSound::Reminder).contains("<audio src=\"ms-winsoundevent:Notification.Reminder\" loop=\"false\"/>"));
-        assert!(toast_xml("", "", AlarmSound::Alarm(1)).contains("\"ms-winsoundevent:Notification.Looping.Alarm\""));
+        assert!(toast_xml("", "", AlarmSound::Alarm(1)).contains("<audio src=\"ms-winsoundevent:Notification.Looping.Alarm\" loop=\"false\"/>"));
         assert!(toast_xml("", "", AlarmSound::Alarm(10)).contains("\"ms-winsoundevent:Notification.Looping.Alarm10\""));
-        // Without an audio element Windows would play its standard sound.
-        assert!(toast_xml("", "", AlarmSound::Silent).contains("<audio silent=\"true\"/>"));
+        // For any other sound Windows would play Alarm 1, so the toast is silent and the widget plays it.
+        for sound in [AlarmSound::Reminder, AlarmSound::Notification, AlarmSound::Message, AlarmSound::Mail, AlarmSound::Silent] {
+            assert!(toast_xml("", "", sound).contains("<audio silent=\"true\"/>"), "{sound:?}");
+        }
     }
 }

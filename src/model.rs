@@ -443,19 +443,19 @@ pub fn amps_label(current_a: Option<f64>, sep: &str) -> String {
 /// The sound of the alarm notification: one of Windows' own notification sounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlarmSound {
+    /// Windows' alarm clock sounds, 1 to 10.
+    Alarm(u8),
     Reminder,
     Notification,
     Message,
     Mail,
-    /// Windows' alarm clock sounds, 1 to 10.
-    Alarm(u8),
     Silent,
 }
 
 impl AlarmSound {
     pub const ALL: [AlarmSound; 15] = {
         use AlarmSound::*;
-        [Reminder, Notification, Message, Mail, Alarm(1), Alarm(2), Alarm(3), Alarm(4), Alarm(5), Alarm(6), Alarm(7), Alarm(8), Alarm(9), Alarm(10), Silent]
+        [Alarm(1), Alarm(2), Alarm(3), Alarm(4), Alarm(5), Alarm(6), Alarm(7), Alarm(8), Alarm(9), Alarm(10), Reminder, Notification, Message, Mail, Silent]
     };
     pub fn name(self) -> String {
         match self {
@@ -478,6 +478,10 @@ impl AlarmSound {
             AlarmSound::Alarm(n) => crate::lang::fill(t.sound_alarm, &[&n.to_string()]),
             AlarmSound::Silent => t.sound_none.into(),
         }
+    }
+    /// Whether Windows plays it with an alarm notification; for any other sound it would play Alarm 1.
+    pub fn in_toast(self) -> bool {
+        matches!(self, AlarmSound::Alarm(_))
     }
     /// Windows' name for the sound; None for silence.
     pub fn event(self) -> Option<String> {
