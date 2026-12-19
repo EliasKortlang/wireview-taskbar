@@ -400,7 +400,7 @@ impl App {
         if self.alarm.update(alarm, std::time::Instant::now()) && self.settings.notify {
             if let Some(f) = &self.state.frame {
                 let (title, text) = crate::ui::alarm::message(f, &self.separator);
-                let _ = crate::ui::alarm::show(&title, &text);
+                let _ = crate::ui::alarm::show(&title, &text, self.settings.alarm_sound);
             }
         }
         self.render();

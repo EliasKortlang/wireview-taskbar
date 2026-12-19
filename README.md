@@ -29,7 +29,7 @@
 - **Hover for everything**: the current and voltage of each wire, the total power and the
   temperatures, with an optional blurred background.
 - **Warns you**: the widget turns your warning color when the WireView reports a current imbalance,
-  and an alarm notification shows even while you game.
+  and an alarm notification, with the sound you choose, shows even while you game.
 - **In the system tray** too, under "Show hidden icons": click it for the settings. Can be turned off.
 - **Your colors**: pick any color for the widget and for the warning, or your Windows accent color.
 - **Feels like Windows 11**: Fluent icons, Mica, light, dark and contrast themes, full keyboard control of the settings, 14 languages.

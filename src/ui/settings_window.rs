@@ -50,7 +50,7 @@ const INFO_LABEL: f32 = 92.0; // the narrowest the color names' column in the in
 const BUTTON_H: f32 = 32.0;
 const COMBO_W: f32 = 200.0;
 /// How many cards the page has, and the first one under the General heading.
-const CARDS: usize = 18;
+const CARDS: usize = 19;
 const FIRST_GENERAL: usize = 9;
 /// Moves the page a little at a time after a turn of the mouse wheel.
 const SCROLL_TIMER: usize = 7;
@@ -80,6 +80,7 @@ enum Hit {
     DoubleClick,
     Notify,
     TestAlarm,
+    AlarmSound,
     Autostart,
     TrayIcon,
     DotGraph,
@@ -595,7 +596,9 @@ fn act(hwnd: HWND, hit: Hit) {
     match hit {
         Hit::Autostart => set_autostart(!autostart_enabled()),
         Hit::TestAlarm => {
-            let _ = crate::ui::alarm::show(t.test_title, t.test_text);
+            if let Some(sound) = with_app(|app| app.settings.alarm_sound) {
+                let _ = crate::ui::alarm::show(t.test_title, t.test_text, sound);
+            }
         }
         Hit::CheckNow => {
             with_app(|app| app.check_for_updates(crate::ui::widget::Asked::FromSettings));
@@ -658,6 +661,15 @@ fn act(hwnd: HWND, hit: Hit) {
             let items = SecondLine::ALL.iter().enumerate().map(|(i, l)| Item::choice(&l.label(), i as u32, *l == current)).collect();
             if let Some(i) = drop_down(hwnd, hit, items) {
                 change(|s| s.second_line = SecondLine::ALL[i as usize]);
+            }
+        }
+        Hit::AlarmSound => {
+            let Some(current) = with_app(|app| app.settings.alarm_sound) else { return };
+            let items = AlarmSound::ALL.iter().enumerate().map(|(i, a)| Item::choice(&a.label(), i as u32, *a == current)).collect();
+            if let Some(i) = drop_down(hwnd, hit, items) {
+                let sound = AlarmSound::ALL[i as usize];
+                change(|s| s.alarm_sound = sound);
+                crate::ui::alarm::play(sound);
             }
         }
         Hit::Weight => {
@@ -925,6 +937,8 @@ impl Window {
         let display_w = combo(&mut measure, &mut self.displays.iter().map(|d| d.1.as_str()));
         let second_names: Vec<String> = SecondLine::ALL.iter().map(|l| l.label()).collect();
         let second_w = combo(&mut measure, &mut second_names.iter().map(|n| n.as_str()));
+        let sound_names: Vec<String> = AlarmSound::ALL.iter().map(|a| a.label()).collect();
+        let sound_w = combo(&mut measure, &mut sound_names.iter().map(|n| n.as_str()));
         let weight_w = combo(&mut measure, &mut TextWeight::MENU_ORDER.iter().map(|wt| wt.label()));
         let theme_w = combo(&mut measure, &mut ThemeMode::ALL.iter().map(|m| m.label()));
 
@@ -976,7 +990,7 @@ impl Window {
 
         // The cards with a label and controls: (card, icon, label, hint, the controls' width). A long
         // hint wraps; the controls go under the label when there's too little room beside it.
-        let rows: [(usize, &str, &str, Option<&str>, f32); 14] = [
+        let rows: [(usize, &str, &str, Option<&str>, f32); 15] = [
             (2, "\u{E8FD}", t.second_line, Some(t.second_line_hint), second_w),
             (5, "\u{E8DD}", t.text_weight, None, weight_w),
             (6, "\u{E706}", t.theme, Some(t.theme_hint), theme_w),
@@ -987,10 +1001,11 @@ impl Window {
             (11, "\u{E8E5}", t.wireview_app, Some(app_text.as_str()), download_w + u(8.0) + browse_w),
             (12, "\u{E8B0}", t.double_click, Some(t.double_click_hint), toggle_w),
             (13, "\u{EA8F}", t.alarm_notification, Some(t.alarm_hint), test_w + u(16.0) + toggle_w),
-            (14, "\u{E7E8}", t.start_with_windows, Some(t.start_hint), toggle_w),
-            (15, "\u{E7C4}", t.tray_icon, Some(t.tray_icon_hint), toggle_w),
-            (16, "\u{E777}", t.update_auto, Some(t.update_auto_hint), toggle_w),
-            (17, "\u{E946}", version.as_str(), (!status.is_empty()).then_some(status.as_str()), check_w),
+            (14, "\u{E8D6}", t.alarm_sound, Some(t.alarm_sound_hint), sound_w),
+            (15, "\u{E7E8}", t.start_with_windows, Some(t.start_hint), toggle_w),
+            (16, "\u{E7C4}", t.tray_icon, Some(t.tray_icon_hint), toggle_w),
+            (17, "\u{E777}", t.update_auto, Some(t.update_auto_hint), toggle_w),
+            (18, "\u{E946}", version.as_str(), (!status.is_empty()).then_some(status.as_str()), check_w),
         ];
         let mut under = [false; CARDS];
         let mut controls_w = [0.0f32; CARDS];
@@ -1056,9 +1071,10 @@ impl Window {
             row_h(15),
             row_h(16),
             row_h(17),
+            row_h(18),
         ];
         // Page title and the info box, then two groups under headings: Appearance (cards 1-8) and
-        // General (9-16).
+        // General (9-18).
         let title_h = u(40.0);
         let mut tops = Vec::new();
         let mut headings = Vec::new();
@@ -1318,25 +1334,30 @@ impl Window {
         let last = targets.len() - 1;
         targets.swap(last - 1, last);
 
-        // 14. Start with Windows.
+        // 14. The sound of that notification.
         card_box(c, 14);
-        label(c, 14, rows[10].1, t.start_with_windows, Some(t.start_hint));
-        toggle(c, &mut targets, 14, v.autostart, Hit::Autostart);
+        label(c, 14, rows[10].1, t.alarm_sound, Some(t.alarm_sound_hint));
+        combo_box(c, &mut targets, Hit::AlarmSound, &v.settings.alarm_sound.label(), 14, sound_w);
 
-        // 15. The icon under "Show hidden icons".
+        // 15. Start with Windows.
         card_box(c, 15);
-        label(c, 15, rows[11].1, t.tray_icon, Some(t.tray_icon_hint));
-        toggle(c, &mut targets, 15, v.settings.tray_icon, Hit::TrayIcon);
+        label(c, 15, rows[11].1, t.start_with_windows, Some(t.start_hint));
+        toggle(c, &mut targets, 15, v.autostart, Hit::Autostart);
 
-        // 16. Automatic updates.
+        // 16. The icon under "Show hidden icons".
         card_box(c, 16);
-        label(c, 16, rows[12].1, t.update_auto, Some(t.update_auto_hint));
-        toggle(c, &mut targets, 16, v.settings.auto_update, Hit::AutoUpdate);
+        label(c, 16, rows[12].1, t.tray_icon, Some(t.tray_icon_hint));
+        toggle(c, &mut targets, 16, v.settings.tray_icon, Hit::TrayIcon);
 
-        // 17. Version and "Check for updates".
+        // 17. Automatic updates.
         card_box(c, 17);
-        label(c, 17, rows[13].1, &version, (!status.is_empty()).then_some(status.as_str()));
-        push_button(c, &mut targets, Hit::CheckNow, t.menu_check_updates, Some("\u{E895}"), anchor(17).0 - check_w, button_y(17), check_w);
+        label(c, 17, rows[13].1, t.update_auto, Some(t.update_auto_hint));
+        toggle(c, &mut targets, 17, v.settings.auto_update, Hit::AutoUpdate);
+
+        // 18. Version and "Check for updates".
+        card_box(c, 18);
+        label(c, 18, rows[14].1, &version, (!status.is_empty()).then_some(status.as_str()));
+        push_button(c, &mut targets, Hit::CheckNow, t.menu_check_updates, Some("\u{E895}"), anchor(18).0 - check_w, button_y(18), check_w);
         self.opacity = opacity_track;
         let on = |list: &[(Rgb, bool)], hit: fn(usize) -> Hit| list.iter().position(|o| o.1).map(hit);
         self.chosen = Style::ALL.iter().position(|o| *o == v.settings.style).map(Hit::Style).into_iter().chain(on(&colors, Hit::Swatch)).chain(on(&warnings, Hit::WarningSwatch)).collect();

@@ -440,6 +440,59 @@ pub fn amps_label(current_a: Option<f64>, sep: &str) -> String {
     current_a.map_or("—".into(), |a| format!("{} A", number(a, 1, sep)))
 }
 
+/// The sound of the alarm notification: one of Windows' own notification sounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlarmSound {
+    Reminder,
+    Notification,
+    Message,
+    Mail,
+    /// Windows' alarm clock sounds, 1 to 10.
+    Alarm(u8),
+    Silent,
+}
+
+impl AlarmSound {
+    pub const ALL: [AlarmSound; 15] = {
+        use AlarmSound::*;
+        [Reminder, Notification, Message, Mail, Alarm(1), Alarm(2), Alarm(3), Alarm(4), Alarm(5), Alarm(6), Alarm(7), Alarm(8), Alarm(9), Alarm(10), Silent]
+    };
+    pub fn name(self) -> String {
+        match self {
+            AlarmSound::Reminder => "Reminder".into(),
+            AlarmSound::Notification => "Notification".into(),
+            AlarmSound::Message => "Message".into(),
+            AlarmSound::Mail => "Mail".into(),
+            AlarmSound::Alarm(n) => format!("Alarm {n}"),
+            AlarmSound::Silent => "None".into(),
+        }
+    }
+    /// What the settings call it.
+    pub fn label(self) -> String {
+        let t = crate::lang::t();
+        match self {
+            AlarmSound::Reminder => t.sound_reminder.into(),
+            AlarmSound::Notification => t.sound_notification.into(),
+            AlarmSound::Message => t.sound_message.into(),
+            AlarmSound::Mail => t.sound_mail.into(),
+            AlarmSound::Alarm(n) => crate::lang::fill(t.sound_alarm, &[&n.to_string()]),
+            AlarmSound::Silent => t.sound_none.into(),
+        }
+    }
+    /// Windows' name for the sound; None for silence.
+    pub fn event(self) -> Option<String> {
+        Some(match self {
+            AlarmSound::Reminder => "Notification.Reminder".into(),
+            AlarmSound::Notification => "Notification.Default".into(),
+            AlarmSound::Message => "Notification.IM".into(),
+            AlarmSound::Mail => "Notification.Mail".into(),
+            AlarmSound::Alarm(1) => "Notification.Looping.Alarm".into(),
+            AlarmSound::Alarm(n) => format!("Notification.Looping.Alarm{n}"),
+            AlarmSound::Silent => return None,
+        })
+    }
+}
+
 /// What the two-line style shows under the highest wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecondLine {
