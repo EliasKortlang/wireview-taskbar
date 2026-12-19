@@ -1,6 +1,6 @@
 //! The hover box, drawn like Windows 11's: rounded, soft shadow, in the taskbar's light or dark mode.
 
-use crate::model::{graph_lines, graph_top, hover_anchor_x, hover_bar_heights, number, px, Rect, Rgb, Theme, RED};
+use crate::model::{graph_lines, graph_top, hover_anchor_x, hover_bar_heights, hover_box_x, number, px, Rect, Rgb, Theme, RED};
 use crate::ui::render::{color, Align, Canvas, TEXT_FONT};
 use crate::system::win;
 use windows::core::w;
@@ -27,6 +27,12 @@ fn graph_block(graph: Option<&Graph>, gap: f32, bars_block: f32, spacing: f32, l
         Some(_) => gap + bars_block - spacing,
         None => 0.0,
     }
+}
+
+/// How solid the box's own color is over the blur. Never less than what Windows' own menus keep their
+/// text readable with, whatever lies behind them.
+fn blur_fill(opacity: u8) -> f32 {
+    0.6 + 0.4 * opacity.min(100) as f32 / 100.0
 }
 
 unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -140,7 +146,7 @@ impl Tip {
         // A contrast theme wants its own solid background, and nothing faint in the graph.
         let solid = theme.contrast.is_some();
         let faint = |alpha: f32| color(ink, if solid { 1.0 } else { alpha });
-        let fill = if self.blurred && !solid { self.opacity.min(100) as f32 / 100.0 } else { 1.0 };
+        let fill = if self.blurred && !solid { blur_fill(self.opacity) } else { 1.0 };
         let radius = px(8.0, scale) as f32; // a flyout's corners in Windows 11
 
         let mut text_w: f32 = 0.0;
@@ -163,11 +169,9 @@ impl Tip {
         let box_h = (line_h * lines.len() as f32 + graph_block + 2.0 * pad_y).ceil() as i32;
         let (w, h) = (box_w + 2 * shadow, box_h + 2 * shadow);
 
-        // Above the widget, centred on the mouse, kept on the screen.
-        let screen = win::monitor_rect(win::monitor_of(self.hwnd), false)
-            .or_else(|| win::monitor_rect(win::monitor_of(win::find("Shell_TrayWnd")), false))
-            .unwrap_or(Rect { left: 0, top: 0, right: 10000, bottom: 10000 });
-        let box_x = (cursor_x - box_w / 2).clamp(screen.left + 4, (screen.right - 4 - box_w).max(screen.left + 4));
+        // Above the widget, centred on the mouse, kept on the widget's screen.
+        let screen = win::monitor_rect(win::monitor_at(widget), false).unwrap_or(widget);
+        let box_x = hover_box_x(screen, cursor_x, box_w);
         let box_y = widget.top - px(10.0, scale) - box_h;
 
         let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
@@ -191,7 +195,12 @@ impl Tip {
         for (i, line) in lines.iter().enumerate() {
             let c = if i == 0 && line == crate::lang::t().hover_imbalance { self.warning } else { ink };
             let y = sy + pad_y + i as f32 * line_h;
-            self.canvas.text(line, TEXT_FONT, 400, font, sx + pad_x, y, text_w + 1.0, line_h, Align::Left, color(c, 1.0));
+            // A wire's volts stand under each other, at the right.
+            let (left, right) = line.split_once("  ").unwrap_or((line, ""));
+            self.canvas.text(left, TEXT_FONT, 400, font, sx + pad_x, y, text_w + 1.0, line_h, Align::Left, color(c, 1.0));
+            if !right.is_empty() {
+                self.canvas.text(right, TEXT_FONT, 400, font, sx + pad_x, y, text_w, line_h, Align::Right, color(c, 1.0));
+            }
         }
         if let Some(g) = graph {
             let gx = sx + pad_x;
@@ -269,6 +278,13 @@ mod tests {
 
     fn graph(chart: bool) -> Graph {
         Graph { history: vec![Some([1.0; 6])], color: Rgb(0, 120, 212), imbalance: false, sep: ",".into(), chart }
+    }
+
+    #[test]
+    fn the_blur_never_takes_over() {
+        for (opacity, fill) in [(0, 0.6), (50, 0.8), (100, 1.0), (255, 1.0)] {
+            assert!((blur_fill(opacity) - fill).abs() < 0.001, "{opacity}");
+        }
     }
 
     #[test]

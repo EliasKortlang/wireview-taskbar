@@ -583,6 +583,11 @@ pub fn hover_anchor_x(widget: Rect, cursor_x: i32) -> i32 {
     cursor_x.clamp(widget.left, widget.right)
 }
 
+/// The hover box's left edge: centred on `center`, kept 4 pixels inside the widget's own screen.
+pub fn hover_box_x(screen: Rect, center: i32, box_w: i32) -> i32 {
+    (center - box_w / 2).clamp(screen.left + 4, (screen.right - 4 - box_w).max(screen.left + 4))
+}
+
 /// Where the widget goes: right edge just left of the tray, centred in the taskbar's height. None when
 /// the taskbar is vertical, mostly off-screen (auto-hidden), or there's no room.
 pub fn place(taskbar: Rect, tray: Rect, size: (i32, i32), monitor: Rect) -> Option<Rect> {
@@ -612,6 +617,17 @@ pub fn covers(window: Rect, monitor: Rect) -> bool {
 /// such as Plex, and it's one answer for all screens.
 pub fn hides_taskbar(over_taskbar: &[Rect], monitor: Rect) -> bool {
     over_taskbar.iter().any(|r| covers(*r, monitor))
+}
+
+/// How long to wait, in milliseconds, before asking for the clock's position again. `poked`: how long
+/// ago something happened that can move it; `answered`: whether the position is known already.
+pub fn tray_pause(poked: Option<u64>, answered: bool) -> u64 {
+    match poked {
+        Some(0..=299) => 40,
+        Some(300..=1999) => 150,
+        _ if answered => 3000,
+        _ => 250,
+    }
 }
 
 /// Where the clock and tray icons start, from the taskbar's parts (their positions on screen): the
@@ -819,6 +835,28 @@ mod tests {
         assert_eq!(hover_anchor_x(widget, 1040), 1040); // follows the mouse over the widget
         assert_eq!(hover_anchor_x(widget, 500), 1000); // a click elsewhere, such as in the settings window
         assert_eq!(hover_anchor_x(widget, 2000), 1100);
+    }
+
+    #[test]
+    fn asks_for_the_clock_often_only_when_it_may_move() {
+        assert_eq!(tray_pause(Some(0), true), 40); // the bell appears within a few frames
+        assert_eq!(tray_pause(Some(300), true), 150);
+        assert_eq!(tray_pause(Some(2000), true), 3000);
+        assert_eq!(tray_pause(None, true), 3000); // the clock gets wider with the time
+        assert_eq!(tray_pause(None, false), 250);
+        assert_eq!(tray_pause(Some(0), false), 40);
+    }
+
+    #[test]
+    fn hover_box_stays_on_the_widgets_screen() {
+        let main = Rect { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let left = Rect { left: -2560, top: 0, right: 0, bottom: 1440 };
+        assert_eq!(hover_box_x(main, 1000, 200), 900);
+        assert_eq!(hover_box_x(left, -1000, 200), -1100);
+        assert_eq!(hover_box_x(left, -50, 200), -204); // not onto the main screen next to it
+        assert_eq!(hover_box_x(main, 2540, 200), 2356);
+        assert_eq!(hover_box_x(main, 10, 200), 4);
+        assert_eq!(hover_box_x(main, 10, 5000), 4); // wider than the screen
     }
 
     #[test]

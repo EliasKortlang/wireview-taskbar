@@ -34,6 +34,12 @@ pub fn monitor_of(hwnd: HWND) -> HMONITOR {
     unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
 }
 
+/// The display a place on the screen is on, or the nearest one.
+pub fn monitor_at(r: Rect) -> HMONITOR {
+    let r = RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+    unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) }
+}
+
 pub fn monitor_rect(monitor: HMONITOR, work_area: bool) -> Option<Rect> {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { GetMonitorInfoW(monitor, &mut info).ok().ok()? };

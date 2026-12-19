@@ -42,7 +42,8 @@
 
 ## Settings
 
-Right-click the widget and choose Settings. Double-click it to open the WireView app.
+Right-click the widget and choose Settings. Click the widget to see all values, or turn on "Open with a
+double-click" to open the WireView app from it.
 
 <p align="center">
   <img src="docs/images/settings.png" width="720" alt="Settings: style, second line and color">

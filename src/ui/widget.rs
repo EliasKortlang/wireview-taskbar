@@ -237,7 +237,10 @@ unsafe extern "system" fn on_location(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obje
         }
         let root = GetAncestor(hwnd, GA_ROOT);
         if root == app.taskbar {
-            app.update_placement(); // the tray got wider or narrower
+            // The tray got wider or narrower. On another display only its other parts say so, for
+            // instance when the Do Not Disturb bell comes or goes next to the clock.
+            tray_poke();
+            app.update_placement();
         } else if root == hwnd && (!app.shown || win::rect_of(hwnd).is_some_and(|r| win::monitor_rect(win::monitor_of(hwnd), false).is_some_and(|m| covers(r, m)))) {
             // Full screen now, or perhaps no longer: Windows also shows or hides the Do Not Disturb
             // bell next to the clock then.
@@ -284,10 +287,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_app(|app| app.update_checked(check, asked));
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            // Without the double-click there's nothing to wait for: one click opens the hover box.
+            with_app(|app| {
+                if !app.opens_app() {
+                    app.show_tip();
+                }
+            });
+            LRESULT(0)
+        }
         WM_LBUTTONDBLCLK => {
             let opens = with_app(|app| {
-                app.hide_tip();
-                app.settings.opens_app(crate::system::wireview_app::known().is_some())
+                let opens = app.opens_app();
+                if opens {
+                    app.hide_tip();
+                }
+                opens
             });
             if opens == Some(true) {
                 crate::system::wireview_app::open(hwnd);
@@ -521,6 +536,11 @@ impl App {
             }
         }
         crate::ui::settings_window::refresh();
+    }
+
+    /// Whether a double-click opens the WireView app.
+    fn opens_app(&self) -> bool {
+        self.settings.opens_app(crate::system::wireview_app::known().is_some())
     }
 
     pub fn hide_tip(&mut self) {
@@ -764,12 +784,12 @@ static TRAY_WANTED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIs
 /// The widget window, so the clock watcher can tell it about a change at once.
 static WIDGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static TRAY_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
-static TRAY_BURST_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static TRAY_POKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// Something happened that can change the clock area's width (a window going full screen turns on
 /// Do Not Disturb, whose bell sits next to the clock): ask again at once and a few times right after.
 fn tray_poke() {
-    *TRAY_BURST_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    *TRAY_POKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     if let Some(t) = TRAY_THREAD.get() {
         t.unpark();
     }
@@ -808,8 +828,8 @@ fn tray_watch(taskbar: HWND) -> Option<(isize, Rect, Option<i32>)> {
                 // Quick while there's no answer yet or just after a poke, else every few seconds: the
                 // clock's width changes with the time.
                 let answered = matches!(*TRAY_FOUND.lock().unwrap_or_else(|e| e.into_inner()), Some((h, _, _)) if h == wanted);
-                let burst = TRAY_BURST_UNTIL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| std::time::Instant::now() < t);
-                std::thread::park_timeout(std::time::Duration::from_millis(if burst { 150 } else if answered { 3000 } else { 250 }));
+                let poked = TRAY_POKED.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed().as_millis() as u64);
+                std::thread::park_timeout(std::time::Duration::from_millis(tray_pause(poked, answered)));
             }
         });
         if let Ok(handle) = spawned {
