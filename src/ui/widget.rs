@@ -628,13 +628,15 @@ impl App {
         if moved {
             self.render();
         }
-        // Re-raise only when the taskbar has come above us; always raising would also cover our menu.
+        // Re-raise only when the taskbar has come above us. With the menu open, just under it, so it
+        // isn't covered; skipping it then left the widget hidden after a full-screen app went away.
         let raise = !self.shown || moved || win::is_above(taskbar, self.hwnd);
-        if raise && !self.menu_open {
+        if raise {
+            let after = if self.menu_open { crate::ui::popup::current().unwrap_or(HWND_TOPMOST) } else { HWND_TOPMOST };
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
-                    HWND_TOPMOST,
+                    after,
                     t.left,
                     t.top,
                     t.width(),
