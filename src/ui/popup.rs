@@ -166,29 +166,62 @@ pub(crate) fn system_look(hwnd: HWND, theme: Theme) {
 }
 
 /// Shows the menu centred above the mouse and waits for a choice. Returns the chosen command.
-/// `owner` must be the foreground window (so the menu gets the keyboard and closes when it loses it).
-pub fn track(owner: HWND, items: Vec<Item>, scale: f32, theme: Theme) -> Option<u32> {
+/// The menu only gets the keyboard if `owner` is the foreground window; the mouse always works.
+/// `previous`: the window that was active before; it may take the keyboard back without closing the menu.
+pub fn track(owner: HWND, items: Vec<Item>, scale: f32, theme: Theme, previous: HWND) -> Option<u32> {
     let mut cursor = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut cursor);
     }
-    run(owner, items, scale, theme, Place::Cursor(cursor))
+    run(owner, items, scale, theme, Place::Cursor(cursor), previous)
 }
 
 /// A drop-down list under `button` (on screen), starting on the selected item. Returns the chosen id.
 pub fn track_list(owner: HWND, items: Vec<Item>, scale: f32, theme: Theme, button: Rect) -> Option<u32> {
-    run(owner, items, scale, theme, Place::Below(button))
+    run(owner, items, scale, theme, Place::Below(button), HWND::default())
 }
 
-fn run(owner: HWND, items: Vec<Item>, scale: f32, theme: Theme, place: Place) -> Option<u32> {
+thread_local! {
+    static SHOWN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// The menu or list that is open now, if any.
+pub fn current() -> Option<HWND> {
+    let h = HWND(SHOWN.get() as *mut _);
+    (!h.is_invalid()).then_some(h)
+}
+
+/// Whether another window took the keyboard (Alt+Tab, the Windows key, another app): then the menu
+/// closes. The window that was active before doesn't count: a full-screen video player such as Plex
+/// takes it back by itself.
+fn lost_to_another_window(fg: HWND, ours: &[HWND], previous: HWND) -> bool {
+    !fg.is_invalid() && !ours.contains(&fg) && fg != previous
+}
+
+/// Whether a mouse button went down outside the menu; one already held when it opened doesn't count.
+fn pressed_outside(was_down: bool, down: bool, inside: bool) -> bool {
+    down && !was_down && !inside
+}
+
+fn any_button_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|&k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0)
+}
+
+const TIMER_WATCH: usize = 1;
+
+fn run(owner: HWND, items: Vec<Item>, scale: f32, theme: Theme, place: Place, previous: HWND) -> Option<u32> {
     let screen = win::monitor_rect(win::monitor_of(owner), false)?;
     let work = win::monitor_rect(win::monitor_of(owner), true).unwrap_or(screen);
     let mut menu = Menu::new(items, scale, theme, place, screen, work)?;
     menu.show(owner)?;
     let root = menu.hwnd;
+    SHOWN.set(root.0 as isize);
     unsafe {
         SetCapture(root);
+        // Clicks elsewhere only reach the menu while it has the mouse; this also sees them without.
+        SetTimer(root, TIMER_WATCH, 30, None);
     }
+    let mut held = any_button_down();
     let mut chosen = None;
     let mut msg = MSG::default();
     let start_fg = unsafe { GetForegroundWindow() };
@@ -229,23 +262,32 @@ fn run(owner: HWND, items: Vec<Item>, scale: f32, theme: Theme, place: Place) ->
                     break;
                 }
             },
+            WM_TIMER if msg.hwnd == root && msg.wParam.0 == TIMER_WATCH => {
+                let down = any_button_down();
+                if pressed_outside(held, down, menu.rect.contains(cursor_pos())) {
+                    break;
+                }
+                held = down;
+            }
             WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR => {}
             _ => unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             },
         }
-        // Lost the mouse or the keyboard to someone else (Alt+Tab, Win key, another app): close.
+        // Lost the keyboard to another window (Alt+Tab, Win key, another app): close. Losing only the
+        // mouse doesn't close it: the timer above still sees a click elsewhere.
         let fg = unsafe { GetForegroundWindow() };
-        let switched = fg != start_fg && fg != owner && fg != root;
-        if unsafe { GetCapture() } != root || switched {
+        if lost_to_another_window(fg, &[start_fg, owner, root], previous) {
             break;
         }
     }
     unsafe {
+        let _ = KillTimer(root, TIMER_WATCH);
         let _ = ReleaseCapture();
         let _ = DestroyWindow(root);
     }
+    SHOWN.set(0);
     chosen
 }
 
@@ -484,6 +526,27 @@ mod tests {
     }
 
     const DARK: Theme = Theme { dark: true, accent: crate::model::BLUE, contrast: None };
+
+    fn h(n: isize) -> HWND {
+        HWND(n as *mut _)
+    }
+
+    #[test]
+    fn stays_open_when_the_window_from_before_takes_the_keyboard_back() {
+        // A full-screen video player such as Plex takes it back by itself; the menu must not close.
+        assert!(!lost_to_another_window(h(5), &[h(1), h(2)], h(5)));
+        assert!(!lost_to_another_window(h(1), &[h(1), h(2)], h(5)));
+        assert!(!lost_to_another_window(HWND::default(), &[h(1), h(2)], h(5))); // between two windows
+        assert!(lost_to_another_window(h(9), &[h(1), h(2)], h(5))); // Alt+Tab, the Windows key
+    }
+
+    #[test]
+    fn closes_on_a_new_press_outside_only() {
+        assert!(pressed_outside(false, true, false));
+        assert!(!pressed_outside(false, true, true)); // on the menu itself
+        assert!(!pressed_outside(true, true, false)); // still held from opening it
+        assert!(!pressed_outside(false, false, false));
+    }
     const SCREEN: Rect = Rect { left: 0, top: 0, right: 2560, bottom: 1440 };
     const WORK: Rect = Rect { left: 0, top: 0, right: 2560, bottom: 1380 };
 

@@ -30,6 +30,16 @@ pub fn rect_of(hwnd: HWND) -> Option<Rect> {
     Some(Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
 }
 
+/// A window's class name ("" if there's none).
+pub fn class_of(hwnd: HWND) -> String {
+    if hwnd.is_invalid() {
+        return String::new();
+    }
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
 pub fn monitor_of(hwnd: HWND) -> HMONITOR {
     unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
 }

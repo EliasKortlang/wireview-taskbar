@@ -1,5 +1,7 @@
 //! The right-click menu's contents and what each choice does.
 
+use crate::model::{covers, Rect};
+use crate::system::win;
 use crate::ui::popup::{self, Item};
 use crate::ui::widget::with_app;
 use windows::Win32::Foundation::*;
@@ -44,6 +46,13 @@ impl Drop for Open {
     }
 }
 
+/// Whether the menu takes the keyboard from the active window. Not from a full-screen app (a game, a
+/// video player such as Plex): taking it away makes some of them take it back at once and jump in front
+/// of the taskbar. The menu then works with the mouse only.
+fn takes_focus(active: Option<Rect>, monitor: Option<Rect>, desktop: bool) -> bool {
+    desktop || !matches!((active, monitor), (Some(a), Some(m)) if covers(a, m))
+}
+
 pub fn show(hwnd: HWND) {
     // Clicks can arrive while the menu is up; one menu at a time.
     let Some(_open) = Open::claim() else { return };
@@ -55,16 +64,20 @@ pub fn show(hwnd: HWND) {
         return;
     };
     let active_before = unsafe { GetForegroundWindow() };
-    unsafe {
-        let _ = SetForegroundWindow(hwnd); // so the menu gets the keyboard and closes when clicking elsewhere
+    let desktop = matches!(win::class_of(active_before).as_str(), "Progman" | "WorkerW");
+    let focus = takes_focus(win::rect_of(active_before), win::monitor_rect(win::monitor_of(active_before), false), desktop);
+    if focus {
+        unsafe {
+            let _ = SetForegroundWindow(hwnd); // so the menu gets the keyboard
+        }
     }
-    let picked = popup::track(hwnd, items(), scale, theme);
+    let picked = popup::track(hwnd, items(), scale, theme, active_before);
 
     // If the menu closed without another window being clicked, give "active" back to the window that
     // had it. Otherwise Windows hands it to the taskbar, which then jumps in front of the widget.
     unsafe {
         let now = GetForegroundWindow();
-        if (now == hwnd || now.is_invalid()) && !active_before.is_invalid() && active_before != hwnd && picked != Some(ID_SETTINGS) {
+        if focus && (now == hwnd || now.is_invalid()) && !active_before.is_invalid() && active_before != hwnd && picked != Some(ID_SETTINGS) {
             let _ = SetForegroundWindow(active_before);
         }
     }
@@ -89,6 +102,17 @@ pub fn show(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_the_keyboard_with_a_full_screen_app() {
+        let screen = Rect { left: -2560, top: 0, right: 0, bottom: 1440 };
+        let full = Rect { left: -2560, top: 0, right: 0, bottom: 1440 };
+        let maximized = Rect { left: -2569, top: -9, right: 9, bottom: 1389 };
+        assert!(!takes_focus(Some(full), Some(screen), false));
+        assert!(takes_focus(Some(maximized), Some(screen), false));
+        assert!(takes_focus(Some(full), Some(screen), true)); // the desktop covers the screen too
+        assert!(takes_focus(None, Some(screen), false));
+    }
 
     #[test]
     fn only_one_menu_at_a_time() {
